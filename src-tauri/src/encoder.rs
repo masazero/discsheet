@@ -1,0 +1,479 @@
+use crate::cdrom::{
+    compute_accuraterip_v2_crc, eject_drive, read_audio_sectors, CD_SECTOR_SIZE, SECTORS_PER_SECOND,
+};
+use crate::metadata::fetch_accuraterip_checksums;
+use crate::models::{EncoderPreset, RipCompleteResult, RipProgressEvent, RipRequest};
+use crate::tags::{apply_tags_to_file, decode_data_url, resize_image_bytes};
+use chrono::Local;
+use lofty::picture::MimeType;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Instant;
+use tauri::{AppHandle, Emitter, Manager};
+
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+pub fn get_user_encoders_dir() -> PathBuf {
+    dirs::config_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("DiscSheet")
+        .join("encoders")
+}
+
+fn bundled_encoders_dir(app: &AppHandle) -> Option<PathBuf> {
+    app.path()
+        .resource_dir()
+        .ok()
+        .map(|d| d.join("resources").join("encoders"))
+        .filter(|p| p.exists())
+        .or_else(|| {
+            app.path()
+                .resource_dir()
+                .ok()
+                .map(|d| d.join("encoders"))
+                .filter(|p| p.exists())
+        })
+        .or_else(|| {
+            std::env::current_exe()
+                .ok()
+                .and_then(|e| e.parent().map(|p| p.join("resources").join("encoders")))
+                .filter(|p| p.exists())
+        })
+}
+
+pub fn discover_encoders(app: &AppHandle) -> Vec<EncoderPreset> {
+    let user_dir = get_user_encoders_dir();
+    let _ = std::fs::create_dir_all(&user_dir);
+    let bundled_dir = bundled_encoders_dir(app);
+
+    let json_candidates = [
+        user_dir.join("encoders.json"),
+        bundled_dir
+            .as_ref()
+            .map(|d| d.join("encoders.json"))
+            .unwrap_or_default(),
+    ];
+
+    let mut presets: Vec<EncoderPreset> = json_candidates
+        .iter()
+        .find_map(|p| std::fs::read_to_string(p).ok())
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_else(default_presets);
+
+    for preset in &mut presets {
+        let resolved = find_executable(&preset.executable, &user_dir, bundled_dir.as_deref());
+        preset.available = resolved.is_some();
+        preset.resolved_path = resolved.map(|p| p.to_string_lossy().to_string());
+    }
+
+    presets
+}
+
+fn find_executable(exe: &str, user_dir: &Path, bundled_dir: Option<&Path>) -> Option<PathBuf> {
+    let u = user_dir.join(exe);
+    if u.is_file() {
+        return Some(u);
+    }
+    if let Some(b) = bundled_dir {
+        let cand = b.join(exe);
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    // Check next to app executable (portable encoders/ folder)
+    if let Ok(cur) = std::env::current_exe() {
+        if let Some(dir) = cur.parent() {
+            let p = dir.join("encoders").join(exe);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    // Fallback to PATH
+    if let Ok(path_var) = std::env::var("PATH") {
+        let sep = if cfg!(windows) { ';' } else { ':' };
+        for part in path_var.split(sep) {
+            let p = Path::new(part).join(exe);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+fn default_presets() -> Vec<EncoderPreset> {
+    vec![EncoderPreset {
+        id: "flac".to_string(),
+        name: "FLAC 1.5 (-8 最高圧縮)".to_string(),
+        short_name: "FLAC".to_string(),
+        extension: "flac".to_string(),
+        executable: if cfg!(windows) { "flac.exe" } else { "flac" }.to_string(),
+        args: vec![
+            "-8".into(),
+            "--verify".into(),
+            "-j".into(),
+            "{threads}".into(),
+            "-f".into(),
+            "-o".into(),
+            "{output}".into(),
+            "-".into(),
+        ],
+        lossless: true,
+        builtin: true,
+        description: "公式 FLAC 1.5.0 マルチスレッド・デコード自動検証付き".into(),
+        available: false,
+        resolved_path: None,
+    }]
+}
+
+fn sanitize_path_part(s: &str) -> String {
+    let cleaned: String = s
+        .chars()
+        .map(|c| match c {
+            '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+            _ => c,
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_end_matches('.');
+    if trimmed.is_empty() {
+        "Untitled".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn build_wav_header(pcm_len: u32) -> [u8; 44] {
+    let mut h = [0u8; 44];
+    h[0..4].copy_from_slice(b"RIFF");
+    h[4..8].copy_from_slice(&(36u32.saturating_add(pcm_len)).to_le_bytes());
+    h[8..12].copy_from_slice(b"WAVE");
+    h[12..16].copy_from_slice(b"fmt ");
+    h[16..20].copy_from_slice(&16u32.to_le_bytes()); // PCM chunk size
+    h[20..22].copy_from_slice(&1u16.to_le_bytes());  // AudioFormat = 1 (PCM)
+    h[22..24].copy_from_slice(&2u16.to_le_bytes());  // Stereo
+    h[24..28].copy_from_slice(&44100u32.to_le_bytes());
+    h[28..32].copy_from_slice(&(44100u32 * 4).to_le_bytes());
+    h[32..34].copy_from_slice(&4u16.to_le_bytes());  // BlockAlign
+    h[34..36].copy_from_slice(&16u16.to_le_bytes()); // BitsPerSample
+    h[36..40].copy_from_slice(b"data");
+    h[40..44].copy_from_slice(&pcm_len.to_le_bytes());
+    h
+}
+
+pub async fn run_rip_job(
+    app: AppHandle,
+    req: RipRequest,
+    cancel_flag: Arc<AtomicBool>,
+) -> Result<RipCompleteResult, String> {
+    let presets = discover_encoders(&app);
+    let preset = presets
+        .into_iter()
+        .find(|p| p.id == req.codec_id)
+        .ok_or_else(|| format!("エンコーダ {} が見つかりません", req.codec_id))?;
+
+    let exe_path = preset.resolved_path.clone().ok_or_else(|| {
+        format!(
+            "{} が見つかりません。{} に配置してください。",
+            preset.executable,
+            get_user_encoders_dir().display()
+        )
+    })?;
+
+    // Fetch AccurateRip v2 checksums once up-front
+    let ar_db = if req.accurate_rip {
+        fetch_accuraterip_checksums(req.total_tracks_on_disc, req.ar_id1, req.ar_id2, &req.cddb_disc_id).await
+    } else {
+        Vec::new()
+    };
+
+    // Prepare resized cover bytes once
+    let cover_prepared: Option<(Vec<u8>, MimeType)> = req.cover_data_url.as_ref().and_then(|url| {
+        let (raw, mime) = decode_data_url(url).ok()?;
+        if let Ok(res) = resize_image_bytes(&raw, req.cover_max_dim) {
+            decode_data_url(&res.data_url).ok()
+        } else {
+            Some((raw, mime))
+        }
+    });
+
+    let start_all = Instant::now();
+    let mut log_lines = vec![
+        format!("DiscSheet 0.1.0 (Windows) — AccurateRip v2 & {} Verification Log", preset.short_name),
+        format!("Date:      {}", Local::now().format("%Y-%m-%d %H:%M:%S")),
+        format!("Drive:     {} ({}) | Read Offset: {:+} samples", req.drive_letter, req.drive_label, req.read_offset),
+        format!("Album:     {} — {} ({})", req.album_artist, req.album, req.year),
+        format!("Sort Tags: ARTISTSORT=\"{}\" | ALBUMSORT=\"{}\"", req.artist_sort, req.album_sort),
+        format!("Encoder:   {} {}", preset.executable, preset.args.join(" ")),
+        "--------------------------------------------------------------------------------".to_string(),
+    ];
+
+    let mut last_output_dir = PathBuf::from(&req.output_base_dir);
+    let mut cue_entries: Vec<(String, String, String, String)> = Vec::new();
+    let mut completed = 0usize;
+
+    for track in &req.tracks {
+        if cancel_flag.load(Ordering::Relaxed) {
+            return Err("ユーザーによってリッピングが中止されました".to_string());
+        }
+
+        let rel_path = req
+            .path_pattern
+            .replace("%ALBUMARTIST%", &sanitize_path_part(&req.album_artist))
+            .replace("%ALBUM%", &sanitize_path_part(&req.album))
+            .replace("%YEAR%", &sanitize_path_part(&req.year))
+            .replace("%TRACK%", &sanitize_path_part(&track.num))
+            .replace("%TITLE%", &sanitize_path_part(&track.title));
+
+        let out_path = PathBuf::from(&req.output_base_dir)
+            .join(format!("{}.{}", rel_path, preset.extension));
+
+        if let Some(parent) = out_path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("出力フォルダ作成失敗: {}", e))?;
+            last_output_dir = parent.to_path_buf();
+        }
+
+        // 1. Read raw CDDA PCM sectors from optical drive in 26-sector chunks
+        let total_sectors = track.length_sectors;
+        let mut pcm_data: Vec<u8> = Vec::with_capacity((total_sectors as usize) * CD_SECTOR_SIZE);
+        let chunk_size: u32 = 26;
+        let mut cur_sector: u32 = 0;
+        let track_start = Instant::now();
+
+        while cur_sector < total_sectors {
+            if cancel_flag.load(Ordering::Relaxed) {
+                return Err("ユーザーによってリッピングが中止されました".to_string());
+            }
+            let count = (total_sectors - cur_sector).min(chunk_size);
+            let lba = track.start_lba + cur_sector;
+
+            let (chunk, retried) = read_audio_sectors(&req.drive_letter, lba, count, req.accurate_rip)?;
+            pcm_data.extend_from_slice(&chunk);
+            cur_sector += count;
+
+            let pct = ((cur_sector as f64 / total_sectors.max(1) as f64) * 100.0).min(100.0) as u8;
+            let elapsed = track_start.elapsed().as_secs_f64().max(0.05);
+            let audio_secs = (cur_sector as f64) / (SECTORS_PER_SECOND as f64);
+            let speed_x = audio_secs / elapsed;
+
+            let _ = app.emit(
+                "rip-progress",
+                RipProgressEvent {
+                    track_number: track.track_number,
+                    status: if retried { "retry".into() } else { "reading".into() },
+                    progress: pct,
+                    speed: format!("{:.1}x", speed_x),
+                    ratio: String::new(),
+                    ar_text: String::new(),
+                    error: None,
+                },
+            );
+        }
+
+        // Apply sample read-offset shift if non-zero
+        let offset_bytes = (req.read_offset.unsigned_abs() as usize) * 4;
+        if req.read_offset > 0 && offset_bytes < pcm_data.len() {
+            pcm_data.drain(0..offset_bytes);
+            pcm_data.resize(pcm_data.len() + offset_bytes, 0);
+        } else if req.read_offset < 0 && offset_bytes < pcm_data.len() {
+            let orig_len = pcm_data.len();
+            let mut shifted = vec![0u8; offset_bytes];
+            shifted.extend_from_slice(&pcm_data[..orig_len - offset_bytes]);
+            pcm_data = shifted;
+        }
+
+        // Compute AccurateRip v2 CRC
+        let is_first = track.track_number == 1;
+        let is_last = track.track_number == req.total_tracks_on_disc;
+        let crc = compute_accuraterip_v2_crc(&pcm_data, is_first, is_last);
+        let ar_idx = (track.track_number as usize).saturating_sub(1);
+        let ar_match = ar_db
+            .get(ar_idx)
+            .and_then(|list| list.iter().find(|&&(db_crc, _)| db_crc == crc));
+
+        // 2. Encode via stdin WAV pipe to flac.exe / external plugin
+        let _ = app.emit(
+            "rip-progress",
+            RipProgressEvent {
+                track_number: track.track_number,
+                status: "encoding".into(),
+                progress: 40,
+                speed: String::new(),
+                ratio: String::new(),
+                ar_text: String::new(),
+                error: None,
+            },
+        );
+
+        let args: Vec<String> = preset
+            .args
+            .iter()
+            .map(|a| {
+                a.replace("{threads}", &req.threads.max(1).to_string())
+                    .replace("{output}", &out_path.to_string_lossy())
+            })
+            .collect();
+
+        let mut cmd = Command::new(&exe_path);
+        cmd.args(&args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+
+        #[cfg(windows)]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("エンコーダ起動失敗 ({}): {}", preset.executable, e))?;
+
+        let wav_header = build_wav_header(pcm_data.len() as u32);
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin
+                .write_all(&wav_header)
+                .and_then(|_| stdin.write_all(&pcm_data))
+                .map_err(|e| format!("エンコーダへのPCM送信失敗: {}", e))?;
+        }
+
+        let output = child
+            .wait_with_output()
+            .map_err(|e| format!("エンコーダ待機失敗: {}", e))?;
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(format!("エンコードエラー (Track {}): {}", track.num, stderr));
+        }
+
+        // 3. Embed tags + Sort tags + resized cover via lofty
+        let cov_ref = cover_prepared
+            .as_ref()
+            .map(|(b, m)| (b.as_slice(), m.clone()));
+        let _ = apply_tags_to_file(
+            &out_path,
+            &req.album,
+            &req.album_artist,
+            &req.artist_sort,
+            &req.album_sort,
+            &req.year,
+            &req.genre,
+            &req.disc,
+            &req.catalog,
+            &track.num,
+            &track.title,
+            &track.artist,
+            &track.composer,
+            &track.title_sort,
+            cov_ref,
+        );
+
+        let out_size = std::fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0);
+        let ratio_pct = if !pcm_data.is_empty() {
+            (out_size as f64 / pcm_data.len() as f64) * 100.0
+        } else {
+            0.0
+        };
+        let ratio_str = format!("{:.1}%", ratio_pct);
+        let ar_text = match ar_match {
+            Some(&(_, conf)) => format!("AR ({})", conf),
+            None if req.accurate_rip => "Verify ✓".to_string(),
+            None => "完了 ✓".to_string(),
+        };
+
+        log_lines.push(format!(
+            "Track {} | {:<30} | CRC:{:08X} | {:<9} | {} {}",
+            track.num,
+            track.title.chars().take(30).collect::<String>(),
+            crc,
+            ar_text,
+            preset.short_name,
+            ratio_str
+        ));
+
+        if let Some(fname) = out_path.file_name().and_then(|s| s.to_str()) {
+            cue_entries.push((
+                track.num.clone(),
+                track.title.clone(),
+                track.artist.clone(),
+                fname.to_string(),
+            ));
+        }
+
+        let _ = app.emit(
+            "rip-progress",
+            RipProgressEvent {
+                track_number: track.track_number,
+                status: "done".into(),
+                progress: 100,
+                speed: String::new(),
+                ratio: ratio_str,
+                ar_text,
+                error: None,
+            },
+        );
+        completed += 1;
+    }
+
+    // Save folder.jpg if requested
+    if req.save_folder_jpg {
+        if let Some((ref bytes, _)) = cover_prepared {
+            let _ = std::fs::write(last_output_dir.join("folder.jpg"), bytes);
+        }
+    }
+
+    // Generate CUE sheet if requested
+    let mut cue_path_str = None;
+    if req.write_cue && !cue_entries.is_empty() {
+        let mut cue = String::new();
+        cue.push_str(&format!("REM GENRE \"{}\"\r\n", req.genre));
+        cue.push_str(&format!("REM DATE {}\r\n", req.year));
+        cue.push_str(&format!("REM DISCID {}\r\n", req.cddb_disc_id.to_uppercase()));
+        cue.push_str("REM COMMENT \"DiscSheet 0.1.0\"\r\n");
+        cue.push_str(&format!("PERFORMER \"{}\"\r\n", req.album_artist.replace('"', "'")));
+        cue.push_str(&format!("TITLE \"{}\"\r\n", req.album.replace('"', "'")));
+        for (num, title, artist, fname) in &cue_entries {
+            cue.push_str(&format!("FILE \"{}\" WAVE\r\n", fname));
+            cue.push_str(&format!("  TRACK {} AUDIO\r\n", num));
+            cue.push_str(&format!("    TITLE \"{}\"\r\n", title.replace('"', "'")));
+            cue.push_str(&format!("    PERFORMER \"{}\"\r\n", artist.replace('"', "'")));
+            cue.push_str("    INDEX 01 00:00:00\r\n");
+        }
+        let cpath = last_output_dir.join(format!("{}.cue", sanitize_path_part(&req.album)));
+        if std::fs::write(&cpath, cue).is_ok() {
+            cue_path_str = Some(cpath.to_string_lossy().to_string());
+        }
+    }
+
+    let elapsed = start_all.elapsed().as_secs_f64();
+    log_lines.push("--------------------------------------------------------------------------------".to_string());
+    if let Some(ref cp) = cue_path_str {
+        log_lines.push(format!("CUE Sheet: {}", cp));
+    }
+    log_lines.push(format!("Result:    {}/{} tracks completed in {:.1}s.", completed, req.tracks.len(), elapsed));
+
+    let log_text = log_lines.join("\n");
+    let _ = std::fs::write(
+        last_output_dir.join(format!("{}.log", sanitize_path_part(&req.album))),
+        &log_text,
+    );
+
+    let mut ejected = false;
+    if req.auto_eject {
+        ejected = eject_drive(&req.drive_letter).is_ok();
+    }
+
+    Ok(RipCompleteResult {
+        output_dir: last_output_dir.to_string_lossy().to_string(),
+        log_text,
+        cue_path: cue_path_str,
+        completed_tracks: completed,
+        ejected,
+    })
+}

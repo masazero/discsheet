@@ -1,0 +1,126 @@
+import { invoke, convertFileSrc } from '@tauri-apps/api/core';
+import { listen, type UnlistenFn } from '@tauri-apps/api/event';
+import { open } from '@tauri-apps/plugin-dialog';
+import { openPath } from '@tauri-apps/plugin-opener';
+import type {
+  CdTocInfo,
+  CoverCandidate,
+  DriveInfo,
+  EncoderPreset,
+  MetadataCandidate,
+  ResizedImageResult,
+  RipCompleteResult,
+  RipProgressEvent,
+  SteSaveItem,
+  SteSaveResult,
+  SteTrack,
+} from './types';
+
+export const isTauri = () => typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+
+export async function getDefaultMusicDir(): Promise<string> {
+  if (!isTauri()) return 'C:\\Users\\Music\\FLAC';
+  return invoke<string>('get_default_music_dir');
+}
+
+export async function getEncodersDir(): Promise<string> {
+  if (!isTauri()) return '%APPDATA%\\DiscSheet\\encoders';
+  return invoke<string>('get_encoders_dir');
+}
+
+export async function openFolderInExplorer(path: string): Promise<void> {
+  if (!isTauri()) return;
+  await openPath(path);
+}
+
+export async function pickFolderDialog(title: string): Promise<string | null> {
+  if (!isTauri()) return null;
+  const selected = await open({ directory: true, multiple: false, title });
+  return typeof selected === 'string' ? selected : null;
+}
+
+export async function listOpticalDrives(): Promise<DriveInfo[]> {
+  if (!isTauri()) return [];
+  return invoke<DriveInfo[]>('list_optical_drives');
+}
+
+export async function readCdToc(driveLetter: string): Promise<CdTocInfo> {
+  return invoke<CdTocInfo>('read_cd_toc', { driveLetter });
+}
+
+export async function ejectOpticalDrive(driveLetter: string): Promise<void> {
+  if (!isTauri()) return;
+  await invoke('eject_optical_drive', { driveLetter });
+}
+
+export async function lookupCdMetadata(toc: CdTocInfo): Promise<MetadataCandidate[]> {
+  return invoke<MetadataCandidate[]>('lookup_cd_metadata', { toc });
+}
+
+export async function searchCdMetadata(query: string): Promise<MetadataCandidate[]> {
+  return invoke<MetadataCandidate[]>('search_cd_metadata', { query });
+}
+
+export async function searchAlbumCovers(
+  album: string,
+  artist: string,
+  mbReleaseId: string | null
+): Promise<CoverCandidate[]> {
+  return invoke<CoverCandidate[]>('search_album_covers', { album, artist, mbReleaseId });
+}
+
+export async function fetchCoverResized(url: string, maxDim: number): Promise<ResizedImageResult> {
+  return invoke<ResizedImageResult>('fetch_cover_resized', { url, maxDim });
+}
+
+export async function resizeCoverDataUrl(dataUrl: string, maxDim: number): Promise<ResizedImageResult> {
+  return invoke<ResizedImageResult>('resize_cover_data_url', { dataUrl, maxDim });
+}
+
+export async function scanMusicFolder(folderPath: string): Promise<SteTrack[]> {
+  return invoke<SteTrack[]>('scan_music_folder', { folderPath });
+}
+
+export async function saveSteTracks(items: SteSaveItem[], coverMaxDim: number): Promise<SteSaveResult[]> {
+  return invoke<SteSaveResult[]>('save_ste_tracks', { items, coverMaxDim });
+}
+
+export async function listEncoders(): Promise<EncoderPreset[]> {
+  if (!isTauri()) {
+    return [
+      {
+        id: 'flac',
+        name: 'FLAC 1.5 (-8 最高圧縮)',
+        shortName: 'FLAC',
+        extension: 'flac',
+        executable: 'flac.exe',
+        args: ['-8', '--verify', '-j', '{threads}'],
+        lossless: true,
+        builtin: true,
+        description: '公式 FLAC 1.5.0 マルチスレッド・デコード自動検証付き',
+        available: true,
+        resolvedPath: 'encoders\\flac.exe',
+      },
+    ];
+  }
+  return invoke<EncoderPreset[]>('list_encoders');
+}
+
+export async function startCdRip(request: Record<string, unknown>): Promise<RipCompleteResult> {
+  return invoke<RipCompleteResult>('start_cd_rip', { request });
+}
+
+export async function cancelCdRip(): Promise<void> {
+  if (!isTauri()) return;
+  await invoke('cancel_cd_rip');
+}
+
+export async function onRipProgress(cb: (ev: RipProgressEvent) => void): Promise<UnlistenFn> {
+  if (!isTauri()) return () => {};
+  return listen<RipProgressEvent>('rip-progress', (event) => cb(event.payload));
+}
+
+export function audioFileToSrc(filePath: string): string {
+  if (!isTauri()) return '';
+  return convertFileSrc(filePath);
+}

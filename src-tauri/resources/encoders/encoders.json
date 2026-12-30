@@ -1,0 +1,68 @@
+[
+  {
+    "id": "flac",
+    "name": "FLAC 1.5 (-8 最高圧縮)",
+    "shortName": "FLAC",
+    "extension": "flac",
+    "executable": "flac.exe",
+    "args": ["-8", "--verify", "-j", "{threads}", "-f", "-o", "{output}", "-"],
+    "lossless": true,
+    "builtin": true,
+    "description": "公式 FLAC 1.5.0 マルチスレッド・デコード自動検証付き（標準同梱）"
+  },
+  {
+    "id": "flac_fast",
+    "name": "FLAC 1.5 (-5 標準・高速)",
+    "shortName": "FLAC -5",
+    "extension": "flac",
+    "executable": "flac.exe",
+    "args": ["-5", "--verify", "-j", "{threads}", "-f", "-o", "{output}", "-"],
+    "lossless": true,
+    "builtin": true,
+    "description": "公式 FLAC 1.5.0 標準圧縮（音質は-8と100%同一）"
+  },
+  {
+    "id": "opus",
+    "name": "Opus 192kbps (opusenc.exe)",
+    "shortName": "Opus",
+    "extension": "opus",
+    "executable": "opusenc.exe",
+    "args": ["--bitrate", "192", "--vbr", "-", "{output}"],
+    "lossless": false,
+    "builtin": false,
+    "description": "encoders フォルダに opusenc.exe を配置すると有効化"
+  },
+  {
+    "id": "aac",
+    "name": "Apple AAC TVBR (qaac64.exe)",
+    "shortName": "AAC",
+    "extension": "m4a",
+    "executable": "qaac64.exe",
+    "args": ["-V", "127", "--ignorelength", "-", "-o", "{output}"],
+    "lossless": false,
+    "builtin": false,
+    "description": "encoders フォルダに qaac64.exe を配置すると有効化"
+  },
+  {
+    "id": "mp3",
+    "name": "MP3 V0 最高音質 (lame.exe)",
+    "shortName": "MP3",
+    "extension": "mp3",
+    "executable": "lame.exe",
+    "args": ["-V", "0", "--vbr-new", "-", "{output}"],
+    "lossless": false,
+    "builtin": false,
+    "description": "encoders フォルダに lame.exe を配置すると有効化"
+  },
+  {
+    "id": "alac",
+    "name": "Apple Lossless (ffmpeg.exe)",
+    "shortName": "ALAC",
+    "extension": "m4a",
+    "executable": "ffmpeg.exe",
+    "args": ["-y", "-i", "pipe:0", "-c:a", "alac", "{output}"],
+    "lossless": true,
+    "builtin": false,
+    "description": "encoders フォルダに ffmpeg.exe を配置すると有効化"
+  }
+]

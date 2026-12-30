@@ -1,0 +1,2367 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  audioFileToSrc,
+  cancelCdRip,
+  ejectOpticalDrive,
+  fetchCoverResized,
+  getDefaultMusicDir,
+  getEncodersDir,
+  listEncoders,
+  listOpticalDrives,
+  lookupCdMetadata,
+  onRipProgress,
+  openFolderInExplorer,
+  pickFolderDialog,
+  readCdToc,
+  resizeCoverDataUrl,
+  saveSteTracks,
+  scanMusicFolder,
+  searchAlbumCovers,
+  searchCdMetadata,
+  startCdRip,
+} from './api';
+import type {
+  AlbumMeta,
+  CdTocInfo,
+  CdTrackRow,
+  CoverCandidate,
+  DriveInfo,
+  EncoderPreset,
+  MetadataCandidate,
+  SteSaveItem,
+  SteTrack,
+} from './types';
+import {
+  formatDuration,
+  guessSortKey,
+  parseDurationSec,
+  sanitizePathPart,
+  toHalfWidth,
+} from './utils/text';
+
+type Mode = 'cd' | 'ste';
+type ColKey = 'num' | 'title' | 'artist' | 'composer' | 'titleSort' | 'filename';
+
+interface GridCol {
+  key: ColKey;
+  label: string;
+  letter: string;
+  width: string;
+  mono?: boolean;
+  align?: 'center' | 'left';
+}
+
+interface Snapshot {
+  cdAlbum: AlbumMeta;
+  cdTracks: CdTrackRow[];
+  steTracks: SteTrack[];
+}
+
+const STE_DIFF_KEYS: (keyof SteTrack)[] = [
+  'num',
+  'title',
+  'artist',
+  'composer',
+  'titleSort',
+  'filename',
+  'album',
+  'albumArtist',
+  'artistSort',
+  'albumSort',
+  'year',
+  'genre',
+  'disc',
+  'catalog',
+];
+
+const EMPTY_ALBUM: AlbumMeta = {
+  album: '',
+  albumArtist: '',
+  artistSort: '',
+  albumSort: '',
+  year: '',
+  genre: '',
+  disc: '1/1',
+  catalog: '',
+};
+
+export default function App() {
+  const [theme, setTheme] = useState<'dark' | 'light'>('dark');
+  const [mode, setMode] = useState<Mode>('cd');
+
+  // Optical Drives & CD state
+  const [drives, setDrives] = useState<DriveInfo[]>([]);
+  const [selectedDrive, setSelectedDrive] = useState<string>('');
+  const [toc, setToc] = useState<CdTocInfo | null>(null);
+  const [dbCandidates, setDbCandidates] = useState<MetadataCandidate[]>([]);
+  const [activeCandIdx, setActiveCandIdx] = useState<number>(0);
+  const [cdLoading, setCdLoading] = useState(false);
+
+  const [cdAlbum, setCdAlbum] = useState<AlbumMeta>(EMPTY_ALBUM);
+  const [cdTracks, setCdTracks] = useState<CdTrackRow[]>([]);
+  const [cdBaseline, setCdBaseline] = useState<CdTrackRow[]>([]);
+  const [cdCoverUrl, setCdCoverUrl] = useState<string | null>(null);
+  const [cdCoverMeta, setCdCoverMeta] = useState<string>('ジャケット未設定');
+
+  // STE (Folder Tag Editor) state
+  const [steFolder, setSteFolder] = useState<string>('');
+  const [steTracks, setSteTracks] = useState<SteTrack[]>([]);
+  const [steBaseline, setSteBaseline] = useState<SteTrack[]>([]);
+  const [steSearch, setSteSearch] = useState<string>('');
+  const [steSaving, setSteSaving] = useState(false);
+
+  // Encoders & Settings
+  const [encoders, setEncoders] = useState<EncoderPreset[]>([]);
+  const [encodersDir, setEncodersDir] = useState<string>('');
+  const [codecId, setCodecId] = useState<string>('flac');
+  const [threads, setThreads] = useState<number>(8);
+  const [outputBaseDir, setOutputBaseDir] = useState<string>('C:\\Users\\Music\\FLAC');
+  const [pathPattern, setPathPattern] = useState<string>('%ALBUMARTIST%\\%ALBUM%\\%TRACK% - %TITLE%');
+  const [optAccurateRip, setOptAccurateRip] = useState<boolean>(true);
+  const [optAutoEject, setOptAutoEject] = useState<boolean>(true);
+  const [optWriteCue, setOptWriteCue] = useState<boolean>(true);
+  const [optFolderJpg, setOptFolderJpg] = useState<boolean>(true);
+  const [optCoverMaxDim, setOptCoverMaxDim] = useState<number>(1000);
+
+  // Column toggles
+  const [showComposer, setShowComposer] = useState(true);
+  const [showSort, setShowSort] = useState(true);
+  const [showFilename, setShowFilename] = useState(true);
+
+  // Spreadsheet selection & editing
+  const [active, setActive] = useState({ r: 0, c: 1 });
+  const [anchor, setAnchor] = useState({ r: 0, c: 1 });
+  const [isSelecting, setIsSelecting] = useState(false);
+  const [editing, setEditing] = useState<{ r: number; c: number; original: string; value: string } | null>(null);
+  const [fillDrag, setFillDrag] = useState<{ startR: number; endR: number; col: number } | null>(null);
+  const [undoStack, setUndoStack] = useState<Snapshot[]>([]);
+  const [redoStack, setRedoStack] = useState<Snapshot[]>([]);
+
+  // Replace bar
+  const [replaceOpen, setReplaceOpen] = useState(false);
+  const [findText, setFindText] = useState('');
+  const [replaceText, setReplaceText] = useState('');
+  const [replaceScope, setReplaceScope] = useState<'all' | ColKey>('all');
+
+  // Ripping state
+  const [ripping, setRipping] = useState(false);
+  const [lastLogText, setLastLogText] = useState('');
+  const [lastOutputDir, setLastOutputDir] = useState('');
+  const [statusMsg, setStatusMsg] = useState('');
+
+  // Modals & Drawers
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [logModalOpen, setLogModalOpen] = useState(false);
+  const [searchModalOpen, setSearchModalOpen] = useState(false);
+  const [manualQuery, setManualQuery] = useState('');
+  const [manualResults, setManualResults] = useState<MetadataCandidate[]>([]);
+  const [manualLoading, setManualLoading] = useState(false);
+
+  const [coverModalOpen, setCoverModalOpen] = useState(false);
+  const [coverCandidates, setCoverCandidates] = useState<CoverCandidate[]>([]);
+  const [coverLoading, setCoverLoading] = useState(false);
+
+  const [fnModalOpen, setFnModalOpen] = useState(false);
+  const [fnDir, setFnDir] = useState<'to-file' | 'to-tag'>('to-file');
+  const [fnFormat, setFnFormat] = useState('%TRACK% - %TITLE%');
+
+  // Audition audio player (real HTML5 audio for STE files)
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const [playingTrack, setPlayingTrack] = useState<{ id: string; title: string; artist: string } | null>(null);
+  const [isPaused, setIsPaused] = useState(false);
+  const [playCur, setPlayCur] = useState(0);
+  const [playDur, setPlayDur] = useState(0);
+  const [playVol, setPlayVol] = useState(0.5);
+
+  // Toast
+  const [toast, setToast] = useState<{ msg: string; tone: 'laser' | 'accurate' | 'retry' | 'fault'; visible: boolean }>({
+    msg: '',
+    tone: 'laser',
+    visible: false,
+  });
+  const toastTimerRef = useRef<number | null>(null);
+  const gridWrapRef = useRef<HTMLDivElement | null>(null);
+  const coverInputRef = useRef<HTMLInputElement | null>(null);
+
+  const showToast = useCallback((msg: string, tone: 'laser' | 'accurate' | 'retry' | 'fault' = 'laser') => {
+    setToast({ msg, tone, visible: true });
+    if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = window.setTimeout(() => {
+      setToast((prev) => ({ ...prev, visible: false }));
+    }, 2800);
+  }, []);
+
+  // Derived columns
+  const editableCols = useMemo<GridCol[]>(() => {
+    const cols: GridCol[] = [
+      { key: 'num', label: '#', letter: 'A', width: '48px', mono: true, align: 'center' },
+      { key: 'title', label: 'タイトル', letter: 'B', width: mode === 'ste' ? '26%' : '30%' },
+      { key: 'artist', label: 'アーティスト', letter: 'C', width: '17%' },
+    ];
+    let code = 68;
+    if (showComposer) cols.push({ key: 'composer', label: '作曲', letter: String.fromCharCode(code++), width: '14%' });
+    if (showSort) cols.push({ key: 'titleSort', label: 'Sort(読み)', letter: String.fromCharCode(code++), width: '15%' });
+    if (mode === 'ste' && showFilename) {
+      cols.push({ key: 'filename', label: 'ファイル名', letter: String.fromCharCode(code++), width: '21%', mono: true });
+    }
+    return cols;
+  }, [mode, showComposer, showSort, showFilename]);
+
+  // Visible rows
+  const visibleSteRows = useMemo(() => {
+    const q = steSearch.trim().toLowerCase();
+    if (!q) return steTracks;
+    return steTracks.filter(
+      (t) =>
+        t.title.toLowerCase().includes(q) ||
+        t.artist.toLowerCase().includes(q) ||
+        t.album.toLowerCase().includes(q) ||
+        t.filename.toLowerCase().includes(q)
+    );
+  }, [steTracks, steSearch]);
+
+  const visibleRows = mode === 'cd' ? cdTracks : visibleSteRows;
+
+  // Selection bounds
+  const bounds = useMemo(() => {
+    const maxR = Math.max(0, visibleRows.length - 1);
+    const maxC = Math.max(0, editableCols.length - 1);
+    const ar = Math.min(active.r, maxR);
+    const ac = Math.min(active.c, maxC);
+    const anr = Math.min(anchor.r, maxR);
+    const anc = Math.min(anchor.c, maxC);
+    return { r1: Math.min(anr, ar), r2: Math.max(anr, ar), c1: Math.min(anc, ac), c2: Math.max(anc, ac) };
+  }, [active, anchor, visibleRows.length, editableCols.length]);
+
+  // STE dirty calculation
+  const steBaselineMap = useMemo(() => {
+    const m = new Map<string, SteTrack>();
+    steBaseline.forEach((b) => m.set(b.id, b));
+    return m;
+  }, [steBaseline]);
+
+  const steDirtyStats = useMemo(() => {
+    let dirtyRows = 0;
+    let dirtyCells = 0;
+    steTracks.forEach((tr) => {
+      const base = steBaselineMap.get(tr.id);
+      if (!base) return;
+      let diffs = 0;
+      STE_DIFF_KEYS.forEach((k) => {
+        if ((tr[k] ?? '') !== (base[k] ?? '')) diffs++;
+      });
+      if (tr.coverChanged) diffs++;
+      if (diffs > 0) {
+        dirtyRows++;
+        dirtyCells += diffs;
+      }
+    });
+    return { dirtyRows, dirtyCells };
+  }, [steTracks, steBaselineMap]);
+
+  const getCellVal = (row: CdTrackRow | SteTrack, key: ColKey): string => {
+    if (key === 'filename') return 'filename' in row ? row.filename : '';
+    return String(row[key] ?? '');
+  };
+
+  const getBaseCellVal = (row: CdTrackRow | SteTrack, key: ColKey, rIdx: number): string => {
+    if (mode === 'cd') {
+      const b = cdBaseline[rIdx];
+      if (!b || key === 'filename') return '';
+      return String(b[key] ?? '');
+    }
+    const b = steBaselineMap.get(row.id);
+    if (!b) return '';
+    return String(b[key] ?? '');
+  };
+
+  const countRowDirty = (row: CdTrackRow | SteTrack, rIdx: number): number => {
+    if (mode === 'cd') {
+      const b = cdBaseline[rIdx];
+      if (!b) return 0;
+      const keys: ('num' | 'title' | 'artist' | 'composer' | 'titleSort')[] = ['num', 'title', 'artist', 'composer', 'titleSort'];
+      return keys.reduce((n, k) => n + ((row as CdTrackRow)[k] !== b[k] ? 1 : 0), 0);
+    }
+    const st = row as SteTrack;
+    const b = steBaselineMap.get(st.id);
+    if (!b) return 0;
+    let n = STE_DIFF_KEYS.reduce((acc, k) => acc + ((st[k] ?? '') !== (b[k] ?? '') ? 1 : 0), 0);
+    if (st.coverChanged) n++;
+    return n;
+  };
+
+  // History
+  const pushHistory = useCallback(() => {
+    setUndoStack((prev) => [
+      ...prev.slice(-49),
+      {
+        cdAlbum: { ...cdAlbum },
+        cdTracks: cdTracks.map((t) => ({ ...t })),
+        steTracks: steTracks.map((t) => ({ ...t })),
+      },
+    ]);
+    setRedoStack([]);
+  }, [cdAlbum, cdTracks, steTracks]);
+
+  const doUndo = useCallback(() => {
+    setUndoStack((prev) => {
+      if (prev.length === 0) return prev;
+      const last = prev[prev.length - 1];
+      setRedoStack((r) => [
+        ...r,
+        {
+          cdAlbum: { ...cdAlbum },
+          cdTracks: cdTracks.map((t) => ({ ...t })),
+          steTracks: steTracks.map((t) => ({ ...t })),
+        },
+      ]);
+      setCdAlbum(last.cdAlbum);
+      setCdTracks(last.cdTracks);
+      setSteTracks(last.steTracks);
+      showToast('元に戻しました');
+      return prev.slice(0, -1);
+    });
+  }, [cdAlbum, cdTracks, steTracks, showToast]);
+
+  const doRedo = useCallback(() => {
+    setRedoStack((prev) => {
+      if (prev.length === 0) return prev;
+      const next = prev[prev.length - 1];
+      setUndoStack((u) => [
+        ...u,
+        {
+          cdAlbum: { ...cdAlbum },
+          cdTracks: cdTracks.map((t) => ({ ...t })),
+          steTracks: steTracks.map((t) => ({ ...t })),
+        },
+      ]);
+      setCdAlbum(next.cdAlbum);
+      setCdTracks(next.cdTracks);
+      setSteTracks(next.steTracks);
+      showToast('やり直しました');
+      return prev.slice(0, -1);
+    });
+  }, [cdAlbum, cdTracks, steTracks, showToast]);
+
+  // Apply MetadataCandidate to CD grid
+  const applyCandidate = useCallback(
+    async (cand: MetadataCandidate, currentToc: CdTocInfo | null) => {
+      setCdAlbum({
+        album: cand.album,
+        albumArtist: cand.albumArtist,
+        artistSort: cand.artistSort || guessSortKey(cand.albumArtist),
+        albumSort: cand.albumSort || guessSortKey(cand.album),
+        year: cand.year,
+        genre: cand.genre,
+        disc: cand.disc || '1/1',
+        catalog: cand.catalog,
+        releaseId: cand.releaseId,
+      });
+
+      const baseTracks = currentToc?.tracks ?? [];
+      const merged: CdTrackRow[] =
+        baseTracks.length > 0
+          ? baseTracks.map((t, i) => {
+              const mt = cand.tracks[i];
+              return {
+                id: `cd_trk_${t.trackNumber}`,
+                trackNumber: t.trackNumber,
+                startLba: t.startLba,
+                lengthSectors: t.lengthSectors,
+                num: String(t.trackNumber).padStart(2, '0'),
+                title: mt?.title || `Track ${String(t.trackNumber).padStart(2, '0')}`,
+                artist: mt?.artist || cand.albumArtist,
+                composer: mt?.composer || '',
+                titleSort: mt?.titleSort || '',
+                duration: t.durationStr,
+                checked: true,
+                status: 'ready',
+                progress: 0,
+                speed: '',
+                ratio: '',
+                arText: '',
+              };
+            })
+          : cand.tracks.map((mt, i) => ({
+              id: `cd_trk_${i + 1}`,
+              trackNumber: i + 1,
+              startLba: 0,
+              lengthSectors: parseDurationSec(mt.duration) * 75,
+              num: mt.num || String(i + 1).padStart(2, '0'),
+              title: mt.title,
+              artist: mt.artist || cand.albumArtist,
+              composer: mt.composer || '',
+              titleSort: mt.titleSort || '',
+              duration: mt.duration,
+              checked: true,
+              status: 'ready',
+              progress: 0,
+              speed: '',
+              ratio: '',
+              arText: '',
+            }));
+
+      setCdTracks(merged);
+      setCdBaseline(merged.map((t) => ({ ...t })));
+
+      if (cand.coverUrl) {
+        try {
+          const res = await fetchCoverResized(cand.coverUrl, optCoverMaxDim);
+          setCdCoverUrl(res.dataUrl);
+          setCdCoverMeta(`${res.width}×${res.height} · ${cand.sourceLabel}`);
+        } catch {
+          // keep existing or empty cover
+        }
+      }
+    },
+    [optCoverMaxDim]
+  );
+
+  // Scan optical drive TOC + parallel CDDB lookup
+  const scanDrive = useCallback(
+    async (driveLetter: string) => {
+      if (!driveLetter) return;
+      setCdLoading(true);
+      setStatusMsg('CDのTOCを読み込み中...');
+      try {
+        const tocInfo = await readCdToc(driveLetter);
+        setToc(tocInfo);
+        const initialRows: CdTrackRow[] = tocInfo.tracks.map((t) => ({
+          id: `cd_trk_${t.trackNumber}`,
+          trackNumber: t.trackNumber,
+          startLba: t.startLba,
+          lengthSectors: t.lengthSectors,
+          num: String(t.trackNumber).padStart(2, '0'),
+          title: `Track ${String(t.trackNumber).padStart(2, '0')}`,
+          artist: '',
+          composer: '',
+          titleSort: '',
+          duration: t.durationStr,
+          checked: true,
+          status: 'ready',
+          progress: 0,
+          speed: '',
+          ratio: '',
+          arText: '',
+        }));
+        setCdTracks(initialRows);
+        setCdBaseline(initialRows.map((t) => ({ ...t })));
+        setCdCoverUrl(null);
+        setCdCoverMeta('ジャケット検索中...');
+
+        setStatusMsg('MusicBrainz / freedb日本語 / GnuDB を並列照合中...');
+        const cands = await lookupCdMetadata(tocInfo);
+        setDbCandidates(cands);
+        setActiveCandIdx(0);
+        if (cands.length > 0) {
+          await applyCandidate(cands[0], tocInfo);
+          setStatusMsg(`${cands[0].sourceLabel} からメタデータを取得しました`);
+          showToast(`${cands[0].sourceLabel} から ${cands[0].tracks.length} 曲のタグを取得しました`, 'accurate');
+        } else {
+          setCdCoverMeta('未検出（「規格品番 / iTunes検索」をお試しください）');
+          setStatusMsg('TOC一致候補なし — 規格品番 / iTunes検索で補完できます');
+          showToast('TOC未登録のCDです。「規格品番 / iTunes検索」から取得できます', 'retry');
+        }
+      } catch (err) {
+        setToc(null);
+        setCdTracks([]);
+        setCdBaseline([]);
+        setDbCandidates([]);
+        setStatusMsg(String(err));
+      } finally {
+        setCdLoading(false);
+      }
+    },
+    [applyCandidate, showToast]
+  );
+
+  // Refresh optical drives & encoders on startup
+  const refreshEnvironment = useCallback(async () => {
+    const [musicDir, encDir, encList, drvList] = await Promise.all([
+      getDefaultMusicDir(),
+      getEncodersDir(),
+      listEncoders(),
+      listOpticalDrives(),
+    ]);
+    setOutputBaseDir(musicDir);
+    setEncodersDir(encDir);
+    setEncoders(encList);
+    setDrives(drvList);
+
+    const firstAvail = encList.find((e) => e.available);
+    if (firstAvail) setCodecId(firstAvail.id);
+
+    const withCd = drvList.find((d) => d.hasAudioCd) || drvList[0];
+    if (withCd) {
+      setSelectedDrive(withCd.letter);
+      if (withCd.hasAudioCd) {
+        await scanDrive(withCd.letter);
+      }
+    }
+  }, [scanDrive]);
+
+  useEffect(() => {
+    refreshEnvironment();
+  }, [refreshEnvironment]);
+
+  // Subscribe to real Rust rip-progress events
+  useEffect(() => {
+    let unlisten: (() => void) | null = null;
+    onRipProgress((ev) => {
+      setCdTracks((prev) =>
+        prev.map((tr) =>
+          tr.trackNumber === ev.trackNumber
+            ? {
+                ...tr,
+                status: ev.status,
+                progress: ev.progress,
+                speed: ev.speed || tr.speed,
+                ratio: ev.ratio || tr.ratio,
+                arText: ev.arText || tr.arText,
+                error: ev.error || undefined,
+              }
+            : tr
+        )
+      );
+    }).then((fn) => {
+      unlisten = fn;
+    });
+    return () => {
+      if (unlisten) unlisten();
+    };
+  }, []);
+
+  // Open STE Folder via native Windows Folder Picker
+  const handleOpenSteFolder = async () => {
+    const dir = await pickFolderDialog('タグ編集する音楽フォルダを選択');
+    if (!dir) return;
+    try {
+      setStatusMsg('フォルダをスキャン中...');
+      const loaded = await scanMusicFolder(dir);
+      const normalized = loaded.map((t) => ({ ...t, checked: true, justSaved: false, lockedError: '', coverChanged: false }));
+      setSteFolder(dir);
+      setSteTracks(normalized);
+      setSteBaseline(normalized.map((t) => ({ ...t })));
+      setActive({ r: 0, c: 1 });
+      setAnchor({ r: 0, c: 1 });
+      setStatusMsg(`${normalized.length} ファイルを読み込みました`);
+      showToast(`${normalized.length} 件の音声ファイルを読み込みました`, 'accurate');
+    } catch (err) {
+      showToast(`フォルダ読込エラー: ${String(err)}`, 'fault');
+    }
+  };
+
+  // Save STE modified tracks to REAL files on disk (Ctrl+S)
+  const handleSaveSte = useCallback(async () => {
+    if (steSaving || steDirtyStats.dirtyRows === 0) return;
+    const toSave: SteSaveItem[] = [];
+    steTracks.forEach((tr) => {
+      const base = steBaselineMap.get(tr.id);
+      if (!base) return;
+      const changed = STE_DIFF_KEYS.some((k) => (tr[k] ?? '') !== (base[k] ?? '')) || Boolean(tr.coverChanged);
+      if (!changed) return;
+      toSave.push({
+        id: tr.id,
+        originalPath: base.filePath,
+        newFilename: tr.filename,
+        album: tr.album,
+        albumArtist: tr.albumArtist,
+        artistSort: tr.artistSort,
+        albumSort: tr.albumSort,
+        year: tr.year,
+        genre: tr.genre,
+        disc: tr.disc,
+        catalog: tr.catalog,
+        num: tr.num,
+        title: tr.title,
+        artist: tr.artist,
+        composer: tr.composer,
+        titleSort: tr.titleSort,
+        coverDataUrl: tr.coverDataUrl,
+        coverChanged: Boolean(tr.coverChanged),
+      });
+    });
+    if (toSave.length === 0) return;
+
+    setSteSaving(true);
+    try {
+      const results = await saveSteTracks(toSave, optCoverMaxDim);
+      const resMap = new Map(results.map((r) => [r.id, r]));
+      let okCount = 0;
+      let errCount = 0;
+
+      const nextTracks = steTracks.map((tr) => {
+        const res = resMap.get(tr.id);
+        if (!res) return tr;
+        if (res.ok) {
+          okCount++;
+          const newFname = res.newPath.split(/[\\/]/).pop() || tr.filename;
+          return { ...tr, filePath: res.newPath, filename: newFname, justSaved: true, lockedError: '', coverChanged: false };
+        }
+        errCount++;
+        return { ...tr, lockedError: res.error || '書き込み失敗', justSaved: false };
+      });
+
+      const nextBaseline = steBaseline.map((b) => {
+        const res = resMap.get(b.id);
+        if (!res || !res.ok) return b;
+        const updated = nextTracks.find((t) => t.id === b.id);
+        return updated ? { ...updated, justSaved: false } : b;
+      });
+
+      setSteTracks(nextTracks);
+      setSteBaseline(nextBaseline);
+
+      if (errCount > 0) {
+        showToast(`${okCount}曲保存 / ${errCount}曲は書込失敗（他アプリ使用中など）`, 'fault');
+      } else {
+        showToast(`${okCount}曲の実ファイルへタグを書き込みました`, 'accurate');
+      }
+
+      window.setTimeout(() => {
+        setSteTracks((prev) => prev.map((t) => ({ ...t, justSaved: false })));
+      }, 1800);
+    } catch (err) {
+      showToast(`保存エラー: ${String(err)}`, 'fault');
+    } finally {
+      setSteSaving(false);
+    }
+  }, [steSaving, steDirtyStats.dirtyRows, steTracks, steBaseline, steBaselineMap, optCoverMaxDim, showToast]);
+
+  // Start / Cancel Real CD Rip
+  const handleStartOrCancelRip = async () => {
+    if (ripping) {
+      await cancelCdRip();
+      setRipping(false);
+      setStatusMsg('リッピングを中止しました');
+      showToast('リッピングを中止しました', 'retry');
+      return;
+    }
+
+    const targets = cdTracks.filter((t) => t.checked);
+    if (!toc || targets.length === 0) {
+      showToast('音楽CDを読み込み、リッピングするトラックを選択してください', 'retry');
+      return;
+    }
+
+    setRipping(true);
+    setEditing(null);
+    setCdTracks((prev) => prev.map((t) => ({ ...t, status: 'ready', progress: 0, speed: '', ratio: '', arText: '' })));
+    setStatusMsg(`リッピング開始 (${targets.length}曲)...`);
+
+    try {
+      const res = await startCdRip({
+        driveLetter: toc.driveLetter,
+        driveLabel: toc.driveLabel,
+        readOffset: toc.readOffset,
+        cddbDiscId: toc.cddbDiscId,
+        arId1: toc.arId1,
+        arId2: toc.arId2,
+        totalTracksOnDisc: toc.tracks.length,
+        codecId,
+        threads,
+        outputBaseDir,
+        pathPattern,
+        writeCue: optWriteCue,
+        accurateRip: optAccurateRip,
+        autoEject: optAutoEject,
+        saveFolderJpg: optFolderJpg,
+        coverMaxDim: optCoverMaxDim,
+        album: cdAlbum.album,
+        albumArtist: cdAlbum.albumArtist,
+        artistSort: cdAlbum.artistSort,
+        albumSort: cdAlbum.albumSort,
+        year: cdAlbum.year,
+        genre: cdAlbum.genre,
+        disc: cdAlbum.disc,
+        catalog: cdAlbum.catalog,
+        coverDataUrl: cdCoverUrl,
+        tracks: targets.map((t) => ({
+          trackNumber: t.trackNumber,
+          startLba: t.startLba,
+          lengthSectors: t.lengthSectors,
+          num: t.num,
+          title: t.title,
+          artist: t.artist,
+          composer: t.composer,
+          titleSort: t.titleSort,
+          duration: t.duration,
+        })),
+      });
+
+      setLastLogText(res.logText);
+      setLastOutputDir(res.outputDir);
+      setStatusMsg(res.ejected ? `完了 (${res.completedTracks}曲) · トレイ排出済` : `完了 (${res.completedTracks}曲)`);
+      showToast(
+        res.ejected
+          ? `全${res.completedTracks}曲のFLACリッピング完了！トレイを排出しました`
+          : `全${res.completedTracks}曲のリッピングが完了しました`,
+        'accurate'
+      );
+    } catch (err) {
+      setStatusMsg(`エラー: ${String(err)}`);
+      showToast(String(err), 'fault');
+    } finally {
+      setRipping(false);
+    }
+  };
+
+  // Mutate visible cell(s) cleanly
+  const updateCells = useCallback(
+    (updater: (row: CdTrackRow | SteTrack, rIdx: number) => void, recordUndo = true) => {
+      if (recordUndo) pushHistory();
+      if (mode === 'cd') {
+        setCdTracks((prev) =>
+          prev.map((tr, i) => {
+            const copy = { ...tr };
+            updater(copy, i);
+            return copy;
+          })
+        );
+      } else {
+        const visibleIds = new Set(visibleSteRows.map((v) => v.id));
+        const idxMap = new Map(visibleSteRows.map((v, i) => [v.id, i]));
+        setSteTracks((prev) =>
+          prev.map((tr) => {
+            if (!visibleIds.has(tr.id)) return tr;
+            const copy = { ...tr, justSaved: false };
+            updater(copy, idxMap.get(tr.id)!);
+            return copy;
+          })
+        );
+      }
+    },
+    [mode, visibleSteRows, pushHistory]
+  );
+
+  // Active Inspector Album metadata
+  const activeSteRow = mode === 'ste' ? visibleSteRows[active.r] || visibleSteRows[0] || null : null;
+  const inspectorAlbum: AlbumMeta =
+    mode === 'cd'
+      ? cdAlbum
+      : activeSteRow
+      ? {
+          album: activeSteRow.album,
+          albumArtist: activeSteRow.albumArtist,
+          artistSort: activeSteRow.artistSort,
+          albumSort: activeSteRow.albumSort,
+          year: activeSteRow.year,
+          genre: activeSteRow.genre,
+          disc: activeSteRow.disc,
+          catalog: activeSteRow.catalog,
+        }
+      : EMPTY_ALBUM;
+
+  const updateInspectorField = (field: keyof AlbumMeta, value: string) => {
+    if (mode === 'cd') {
+      setCdAlbum((prev) => ({ ...prev, [field]: value }));
+    } else if (activeSteRow) {
+      const targetFolder = activeSteRow.folder;
+      setSteTracks((prev) =>
+        prev.map((t) => (t.folder === targetFolder ? { ...t, [field]: value, justSaved: false } : t))
+      );
+    }
+  };
+
+  // Cover art handler (drop, file picker, Ctrl+V)
+  const applyCoverBlob = useCallback(
+    async (blob: Blob, sourceLabel: string) => {
+      const reader = new FileReader();
+      reader.onload = async (ev) => {
+        const rawUrl = String(ev.target?.result || '');
+        if (!rawUrl) return;
+        try {
+          const resized = await resizeCoverDataUrl(rawUrl, optCoverMaxDim);
+          const metaLabel = `${resized.width}×${resized.height} · ${sourceLabel}`;
+          if (mode === 'cd') {
+            setCdCoverUrl(resized.dataUrl);
+            setCdCoverMeta(metaLabel);
+          } else if (activeSteRow) {
+            const targetFolder = activeSteRow.folder;
+            setSteTracks((prev) =>
+              prev.map((t) =>
+                t.folder === targetFolder
+                  ? { ...t, coverDataUrl: resized.dataUrl, coverInfo: metaLabel, coverChanged: true, justSaved: false }
+                  : t
+              )
+            );
+          }
+          showToast(`ジャケットを ${resized.width}×${resized.height} に最適化して適用しました`, 'accurate');
+        } catch (err) {
+          showToast(`画像最適化エラー: ${String(err)}`, 'fault');
+        }
+      };
+      reader.readAsDataURL(blob);
+    },
+    [mode, activeSteRow, optCoverMaxDim, showToast]
+  );
+
+  // Global keyboard shortcuts (Ctrl+S, image/TSV paste)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+        e.preventDefault();
+        if (mode === 'ste') handleSaveSte();
+        else showToast('CDモードではリッピング時にタグが書き込まれます');
+      }
+    };
+    const onPaste = (e: ClipboardEvent) => {
+      const items = e.clipboardData?.items;
+      if (items) {
+        for (const item of Array.from(items)) {
+          if (item.type.startsWith('image/')) {
+            const file = item.getAsFile();
+            if (file) {
+              e.preventDefault();
+              applyCoverBlob(file, 'クリップボード貼付');
+              return;
+            }
+          }
+        }
+      }
+      const tag = document.activeElement?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA') return;
+      const text = e.clipboardData?.getData('text/plain');
+      if (!text || ripping) return;
+      e.preventDefault();
+      const parsed = text.replace(/\r\n/g, '\n').replace(/\n$/, '').split('\n').map((l) => l.split('\t'));
+      let pasted = 0;
+      updateCells((row, rIdx) => {
+        const ri = rIdx - bounds.r1;
+        if (ri < 0 || ri >= parsed.length) return;
+        parsed[ri].forEach((val, ci) => {
+          const col = editableCols[bounds.c1 + ci];
+          if (!col) return;
+          (row as unknown as Record<string, unknown>)[col.key] = val.trim();
+          pasted++;
+        });
+      });
+      showToast(`${pasted}セルを貼り付けました`, 'accurate');
+    };
+    const onMouseUp = () => {
+      if (fillDrag) {
+        const { startR, endR, col } = fillDrag;
+        setFillDrag(null);
+        if (startR !== endR && visibleRows[startR]) {
+          const colDef = editableCols[col];
+          const seed = getCellVal(visibleRows[startR], colDef.key);
+          const step = endR > startR ? 1 : -1;
+          const isNum = colDef.key === 'num' && /^\d+$/.test(seed);
+          const baseNum = isNum ? parseInt(seed, 10) : 0;
+          updateCells((row, rIdx) => {
+            const inSpan = step > 0 ? rIdx > startR && rIdx <= endR : rIdx < startR && rIdx >= endR;
+            if (!inSpan) return;
+            const nextVal = isNum ? String(Math.max(1, baseNum + (rIdx - startR))).padStart(2, '0') : seed;
+            (row as unknown as Record<string, unknown>)[colDef.key] = nextVal;
+          });
+          setAnchor({ r: Math.min(startR, endR), c: col });
+          setActive({ r: Math.max(startR, endR), c: col });
+          showToast(`オートフィル適用（${Math.abs(endR - startR)}セル）`);
+        }
+      }
+      setIsSelecting(false);
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('paste', onPaste);
+    window.addEventListener('mouseup', onMouseUp);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('paste', onPaste);
+      window.removeEventListener('mouseup', onMouseUp);
+    };
+  }, [mode, handleSaveSte, applyCoverBlob, ripping, bounds, editableCols, fillDrag, visibleRows, updateCells, showToast]);
+
+  // Grid keyboard navigation
+  const handleGridKeyDown = (e: React.KeyboardEvent) => {
+    if (editing || visibleRows.length === 0) return;
+    const mod = e.ctrlKey || e.metaKey;
+    if (mod && e.key.toLowerCase() === 'z') { e.preventDefault(); doUndo(); return; }
+    if (mod && e.key.toLowerCase() === 'y') { e.preventDefault(); doRedo(); return; }
+    if (mod && e.key.toLowerCase() === 'h') { e.preventDefault(); setReplaceOpen(true); return; }
+    if (mod && e.key.toLowerCase() === 'c') {
+      e.preventDefault();
+      const lines: string[] = [];
+      for (let r = bounds.r1; r <= bounds.r2; r++) {
+        const vals: string[] = [];
+        for (let c = bounds.c1; c <= bounds.c2; c++) vals.push(getCellVal(visibleRows[r], editableCols[c].key));
+        lines.push(vals.join('\t'));
+      }
+      navigator.clipboard?.writeText(lines.join('\n')).catch(() => {});
+      showToast(`${(bounds.r2 - bounds.r1 + 1) * (bounds.c2 - bounds.c1 + 1)}セルをコピー`);
+      return;
+    }
+
+    const move = (dr: number, dc: number, extend: boolean) => {
+      const nr = Math.max(0, Math.min(visibleRows.length - 1, active.r + dr));
+      const nc = Math.max(0, Math.min(editableCols.length - 1, active.c + dc));
+      setActive({ r: nr, c: nc });
+      if (!extend) setAnchor({ r: nr, c: nc });
+    };
+
+    if (e.key === 'ArrowUp') { e.preventDefault(); move(-1, 0, e.shiftKey); return; }
+    if (e.key === 'ArrowDown') { e.preventDefault(); move(1, 0, e.shiftKey); return; }
+    if (e.key === 'ArrowLeft') { e.preventDefault(); move(0, -1, e.shiftKey); return; }
+    if (e.key === 'ArrowRight') { e.preventDefault(); move(0, 1, e.shiftKey); return; }
+    if (e.key === 'Tab') { e.preventDefault(); move(0, e.shiftKey ? -1 : 1, false); return; }
+    if (e.key === 'Enter' || e.key === 'F2') {
+      e.preventDefault();
+      const orig = getCellVal(visibleRows[active.r], editableCols[active.c].key);
+      setEditing({ r: active.r, c: active.c, original: orig, value: orig });
+      return;
+    }
+    if (e.key === 'Delete' || e.key === 'Backspace') {
+      e.preventDefault();
+      updateCells((row, rIdx) => {
+        if (rIdx < bounds.r1 || rIdx > bounds.r2) return;
+        for (let c = bounds.c1; c <= bounds.c2; c++) {
+          (row as unknown as Record<string, unknown>)[editableCols[c].key] = '';
+        }
+      });
+      return;
+    }
+    if (!mod && !e.altKey && e.key.length === 1 && !ripping) {
+      e.preventDefault();
+      const orig = getCellVal(visibleRows[active.r], editableCols[active.c].key);
+      setEditing({ r: active.r, c: active.c, original: orig, value: e.key });
+    }
+  };
+
+  const commitCellEdit = (val: string, dr: number, dc: number) => {
+    if (!editing) return;
+    const { r, c, original } = editing;
+    setEditing(null);
+    if (val !== original) {
+      const colKey = editableCols[c].key;
+      updateCells((row, rIdx) => {
+        if (rIdx === r) (row as unknown as Record<string, unknown>)[colKey] = val;
+      });
+    }
+    if (dr !== 0 || dc !== 0) {
+      const nr = Math.max(0, Math.min(visibleRows.length - 1, r + dr));
+      const nc = Math.max(0, Math.min(editableCols.length - 1, c + dc));
+      setActive({ r: nr, c: nc });
+      setAnchor({ r: nr, c: nc });
+    }
+    gridWrapRef.current?.focus({ preventScroll: true });
+  };
+
+  // Real Audition Playback (STE real local audio files)
+  const handleTogglePlay = (row: CdTrackRow | SteTrack) => {
+    if (!('filePath' in row)) {
+      showToast('CDモードの簡易試聴は取り込み後のフォルダタグ編集画面で再生できます');
+      return;
+    }
+    const audio = audioRef.current;
+    if (!audio) return;
+
+    if (playingTrack?.id === row.id) {
+      if (audio.paused) {
+        audio.play().catch(() => {});
+        setIsPaused(false);
+      } else {
+        audio.pause();
+        setIsPaused(true);
+      }
+      return;
+    }
+
+    const src = audioFileToSrc(row.filePath);
+    audio.src = src;
+    audio.volume = playVol;
+    audio.play().catch((err) => showToast(`再生できません: ${String(err)}`, 'fault'));
+    setPlayingTrack({ id: row.id, title: `${row.num} · ${row.title}`, artist: row.artist });
+    setIsPaused(false);
+  };
+
+  // 1-Click Japanese cleaners
+  const handleZenkakuToHankaku = () => {
+    let changed = 0;
+    pushHistory();
+    if (mode === 'cd') {
+      setCdAlbum((prev) => {
+        const na = toHalfWidth(prev.album);
+        const naa = toHalfWidth(prev.albumArtist);
+        if (na !== prev.album) changed++;
+        if (naa !== prev.albumArtist) changed++;
+        return { ...prev, album: na, albumArtist: naa };
+      });
+    }
+    updateCells((row) => {
+      (['title', 'artist', 'composer', 'titleSort'] as const).forEach((k) => {
+        const cur = row[k] || '';
+        const conv = toHalfWidth(cur);
+        if (conv !== cur) {
+          row[k] = conv;
+          changed++;
+        }
+      });
+    }, false);
+    showToast(changed > 0 ? `全角英数・スペースを半角に統一（${changed}箇所修正）` : '修正対象の全角文字はありませんでした', changed > 0 ? 'accurate' : 'laser');
+  };
+
+  const handleRenumber = () => {
+    updateCells((row, i) => {
+      row.num = String(i + 1).padStart(2, '0');
+    });
+    showToast('トラック番号を 01〜 連番で振り直しました');
+  };
+
+  const handleAutoSort = () => {
+    pushHistory();
+    updateInspectorField('artistSort', guessSortKey(inspectorAlbum.albumArtist));
+    updateInspectorField('albumSort', guessSortKey(inspectorAlbum.album));
+    updateCells((row) => {
+      if (!row.titleSort) row.titleSort = guessSortKey(row.title);
+    }, false);
+    showToast('Sortタグを自動補完しました', 'accurate');
+  };
+
+  const handleDoReplace = () => {
+    if (!findText) return;
+    let hits = 0;
+    const keys: ColKey[] = replaceScope === 'all' ? ['title', 'artist', 'composer', 'titleSort'] : [replaceScope];
+    updateCells((row) => {
+      keys.forEach((k) => {
+        const cur = getCellVal(row, k);
+        if (cur.includes(findText)) {
+          (row as unknown as Record<string, unknown>)[k] = cur.split(findText).join(replaceText);
+          hits++;
+        }
+      });
+    });
+    showToast(hits > 0 ? `${hits}箇所を一括置換しました` : '一致する文字列がありませんでした');
+  };
+
+  // Manual search (iTunes JP + MusicBrainz)
+  const runManualSearch = async () => {
+    if (!manualQuery.trim()) return;
+    setManualLoading(true);
+    try {
+      const list = await searchCdMetadata(manualQuery.trim());
+      setManualResults(list);
+    } catch (err) {
+      showToast(`検索失敗: ${String(err)}`, 'fault');
+    } finally {
+      setManualLoading(false);
+    }
+  };
+
+  // Cover search modal
+  const openCoverSearch = async () => {
+    setCoverModalOpen(true);
+    setCoverLoading(true);
+    setCoverCandidates([]);
+    try {
+      const cands = await searchAlbumCovers(
+        inspectorAlbum.album,
+        inspectorAlbum.albumArtist,
+        mode === 'cd' ? cdAlbum.releaseId || null : null
+      );
+      setCoverCandidates(cands);
+    } catch (err) {
+      showToast(`ジャケット検索失敗: ${String(err)}`, 'fault');
+    } finally {
+      setCoverLoading(false);
+    }
+  };
+
+  // Active cover display
+  const activeCoverUrl = mode === 'cd' ? cdCoverUrl : activeSteRow?.coverDataUrl || null;
+  const activeCoverMeta = mode === 'cd' ? cdCoverMeta : activeSteRow?.coverInfo || '未設定（ドロップ/Ctrl+V可）';
+
+  // Path preview
+  const activeCodec = encoders.find((e) => e.id === codecId) || encoders[0];
+  const sampleTrack = visibleRows[active.r] || visibleRows[0];
+  const pathPreviewText = useMemo(() => {
+    if (!sampleTrack) return '—';
+    if (mode === 'ste' && 'filePath' in sampleTrack) return sampleTrack.filePath;
+    const ext = activeCodec?.extension || 'flac';
+    const base = outputBaseDir.replace(/\\+$/, '');
+    const filled = pathPattern
+      .replace(/%ALBUMARTIST%/g, sanitizePathPart(cdAlbum.albumArtist))
+      .replace(/%ALBUM%/g, sanitizePathPart(cdAlbum.album))
+      .replace(/%YEAR%/g, sanitizePathPart(cdAlbum.year))
+      .replace(/%TRACK%/g, sanitizePathPart(sampleTrack.num))
+      .replace(/%TITLE%/g, sanitizePathPart(sampleTrack.title));
+    return `${base}\\${filled}.${ext}`;
+  }, [sampleTrack, mode, activeCodec, outputBaseDir, pathPattern, cdAlbum]);
+
+  // Formula bar values
+  const activeCol = editableCols[active.c];
+  const activeRow = visibleRows[active.r];
+  const formulaAddr = activeCol
+    ? bounds.r1 === bounds.r2 && bounds.c1 === bounds.c2
+      ? `${activeCol.letter}${active.r + 1}`
+      : `${editableCols[bounds.c1]?.letter}${bounds.r1 + 1}:${editableCols[bounds.c2]?.letter}${bounds.r2 + 1}`
+    : '—';
+  const formulaValue = editing ? editing.value : activeRow && activeCol ? getCellVal(activeRow, activeCol.key) : '';
+
+  // Footer totals
+  const selectedRows = visibleRows.filter((r) => ('checked' in r ? r.checked !== false : true));
+  const totalSec = selectedRows.reduce((s, r) => s + parseDurationSec(r.duration), 0);
+  const activeDriveObj = drives.find((d) => d.letter === selectedDrive);
+
+  return (
+    <div
+      className="ds-root h-screen w-screen flex flex-col overflow-hidden"
+      data-theme={theme}
+      style={{ background: 'var(--chassis)', color: 'var(--ink-primary)' }}
+    >
+      {/* Hidden real HTML5 Audio element for STE playback */}
+      <audio
+        ref={audioRef}
+        onTimeUpdate={() => setPlayCur(audioRef.current?.currentTime || 0)}
+        onLoadedMetadata={() => setPlayDur(audioRef.current?.duration || 0)}
+        onEnded={() => setIsPaused(true)}
+      />
+
+      {/* =========================================================
+          1. TOP BAR (42px): APP + 2-MODE SWITCH + DRIVE / FOLDER
+          ========================================================= */}
+      <header
+        className="h-[42px] shrink-0 flex items-center justify-between px-3 border-b select-none gap-2"
+        style={{ background: 'var(--mica-bar)', borderColor: 'var(--hairline)' }}
+      >
+        <div className="flex items-center gap-2.5 min-w-0">
+          <div className="flex items-center gap-2 shrink-0">
+            <svg width="18" height="18" viewBox="0 0 20 20" fill="none">
+              <circle cx="10" cy="10" r="8.25" stroke="var(--laser)" strokeWidth="1.6" />
+              <circle cx="10" cy="10" r="2.4" stroke="var(--ink-primary)" strokeWidth="1.4" />
+              <path d="M10 1.75V5.5M14.5 14.5L12 12" stroke="var(--laser)" strokeWidth="1.4" strokeLinecap="round" />
+            </svg>
+            <span className="text-[13px] font-semibold tracking-tight">DiscSheet</span>
+          </div>
+
+          <div role="tablist" className="ds-seg shrink-0">
+            <button
+              role="tab"
+              className="ds-seg-btn"
+              aria-selected={mode === 'cd'}
+              onClick={() => { setMode('cd'); setEditing(null); setActive({ r: 0, c: 1 }); setAnchor({ r: 0, c: 1 }); }}
+            >
+              <span>CDリッピング</span>
+            </button>
+            <button
+              role="tab"
+              className="ds-seg-btn"
+              aria-selected={mode === 'ste'}
+              onClick={() => { setMode('ste'); setEditing(null); setActive({ r: 0, c: 1 }); setAnchor({ r: 0, c: 1 }); }}
+            >
+              <span>フォルダタグ編集</span>
+              {steDirtyStats.dirtyRows > 0 && (
+                <span className="text-[10.5px] ds-mono px-1.5 rounded-full" style={{ background: 'var(--retry-soft)', color: 'var(--retry)' }}>
+                  {steDirtyStats.dirtyRows}
+                </span>
+              )}
+            </button>
+          </div>
+
+          <div className="h-4 w-px shrink-0 hidden md:block" style={{ background: 'var(--hairline)' }} />
+
+          {mode === 'cd' ? (
+            <div className="flex items-center gap-1.5 min-w-0">
+              <select
+                className="ds-select ds-mono max-w-[320px] truncate"
+                value={selectedDrive}
+                onChange={(e) => {
+                  setSelectedDrive(e.target.value);
+                  scanDrive(e.target.value);
+                }}
+              >
+                {drives.length === 0 ? (
+                  <option value="">光学ドライブ未検出（CDドライブを接続して再読込）</option>
+                ) : (
+                  drives.map((d) => (
+                    <option key={d.letter} value={d.letter}>
+                      {d.letter}\ {d.label} {d.hasAudioCd ? `(${d.trackCount}曲)` : '(空)'}
+                    </option>
+                  ))
+                )}
+              </select>
+              <button
+                className="ds-btn ds-btn-subtle text-xs"
+                onClick={() => (selectedDrive ? scanDrive(selectedDrive) : refreshEnvironment())}
+                disabled={cdLoading}
+              >
+                <span>{cdLoading ? '読込中...' : '再読込'}</span>
+              </button>
+              <button
+                className="ds-btn text-xs hidden lg:inline-flex"
+                disabled={!selectedDrive}
+                onClick={async () => {
+                  try {
+                    await ejectOpticalDrive(selectedDrive);
+                    showToast(`${selectedDrive}\\ トレイを排出しました`);
+                  } catch (e) {
+                    showToast(String(e), 'fault');
+                  }
+                }}
+              >
+                <span>イジェクト</span>
+              </button>
+            </div>
+          ) : (
+            <div className="flex items-center gap-1.5 min-w-0">
+              <button className="ds-btn ds-btn-subtle text-xs" onClick={handleOpenSteFolder}>
+                <span>フォルダを開く...</span>
+              </button>
+              {steFolder && (
+                <span className="text-[11.5px] ds-mono truncate max-w-[340px]" style={{ color: 'var(--ink-secondary)' }} title={steFolder}>
+                  {steFolder}
+                </span>
+              )}
+            </div>
+          )}
+        </div>
+
+        <div className="flex items-center gap-1 shrink-0">
+          <button
+            className="ds-btn w-8 px-0"
+            onClick={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
+            title="ライト / ダーク切替"
+          >
+            {theme === 'dark' ? '☀' : '☾'}
+          </button>
+          <button className="ds-btn gap-1.5" onClick={() => setSettingsOpen(true)}>
+            <span>設定・プラグイン</span>
+          </button>
+        </div>
+      </header>
+
+      {/* =========================================================
+          2. MODE-SPECIFIC COMMAND RIBBON (50px)
+          ========================================================= */}
+      {mode === 'cd' ? (
+        <div
+          className="min-h-[50px] shrink-0 flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 border-b"
+          style={{ background: 'var(--chassis)', borderColor: 'var(--hairline)' }}
+        >
+          <div className="flex flex-wrap items-center gap-2 min-w-0">
+            <span className="text-[11.5px] font-medium shrink-0" style={{ color: 'var(--ink-tertiary)' }}>
+              CDDB候補:
+            </span>
+            {dbCandidates.length > 0 ? (
+              <div role="tablist" className="ds-seg">
+                {dbCandidates.map((cand, idx) => (
+                  <button
+                    key={`${cand.source}_${idx}`}
+                    role="tab"
+                    className="ds-seg-btn"
+                    aria-selected={idx === activeCandIdx}
+                    onClick={() => {
+                      setActiveCandIdx(idx);
+                      applyCandidate(cand, toc);
+                    }}
+                  >
+                    <span
+                      className="w-1.5 h-1.5 rounded-full"
+                      style={{ background: cand.source === 'musicbrainz' ? 'var(--accurate)' : 'var(--retry)' }}
+                    />
+                    <span>{cand.sourceLabel}</span>
+                  </button>
+                ))}
+              </div>
+            ) : (
+              <span className="text-[11.5px] ds-mono" style={{ color: 'var(--ink-muted)' }}>
+                {toc ? 'TOC未登録' : 'CD未挿入'}
+              </span>
+            )}
+
+            <button
+              className="ds-btn ds-btn-subtle text-xs"
+              onClick={() => {
+                setManualQuery(cdAlbum.catalog || cdAlbum.album);
+                setSearchModalOpen(true);
+              }}
+            >
+              <span>規格品番 / iTunes検索</span>
+            </button>
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0">
+            {lastLogText && (
+              <button className="ds-btn ds-btn-subtle text-xs" onClick={() => setLogModalOpen(true)}>
+                検証ログ
+              </button>
+            )}
+            {lastOutputDir && (
+              <button className="ds-btn ds-btn-subtle text-xs" onClick={() => openFolderInExplorer(lastOutputDir)}>
+                出力先を開く
+              </button>
+            )}
+            <select
+              className="ds-select ds-mono h-[33px]"
+              value={codecId}
+              onChange={(e) => setCodecId(e.target.value)}
+            >
+              {encoders.map((enc) => (
+                <option key={enc.id} value={enc.id} disabled={!enc.available}>
+                  {enc.name} {enc.available ? '' : '（未配置）'}
+                </option>
+              ))}
+            </select>
+            <button
+              className={`ds-btn ${ripping ? 'ds-btn-danger' : 'ds-btn-primary'}`}
+              onClick={handleStartOrCancelRip}
+              disabled={!ripping && cdTracks.length === 0}
+            >
+              <span>{ripping ? '中止' : `${activeCodec?.shortName || 'FLAC'}でリッピング`}</span>
+            </button>
+          </div>
+        </div>
+      ) : (
+        <div
+          className="min-h-[50px] shrink-0 flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 border-b"
+          style={{ background: 'var(--chassis)', borderColor: 'var(--hairline)' }}
+        >
+          <div className="flex flex-wrap items-center gap-2 min-w-0">
+            <input
+              type="text"
+              className="ds-input w-56"
+              placeholder="曲名・アーティスト・ファイル名で絞込"
+              value={steSearch}
+              onChange={(e) => setSteSearch(e.target.value)}
+            />
+            <button className="ds-btn ds-btn-subtle text-xs" disabled={steTracks.length === 0} onClick={() => setFnModalOpen(true)}>
+              <span>ファイル名 ⇔ タグ変換</span>
+            </button>
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0">
+            <span
+              className="text-[11.5px] ds-mono px-2 py-1 rounded"
+              style={{
+                background: steDirtyStats.dirtyRows > 0 ? 'var(--retry-soft)' : 'var(--accurate-soft)',
+                color: steDirtyStats.dirtyRows > 0 ? 'var(--retry)' : 'var(--accurate)',
+              }}
+            >
+              {steDirtyStats.dirtyRows > 0
+                ? `未適用: ${steDirtyStats.dirtyRows}曲 (${steDirtyStats.dirtyCells}項目)`
+                : '全ファイル実体と同期済 ✓'}
+            </span>
+            <button
+              className="ds-btn ds-btn-subtle text-xs"
+              disabled={steDirtyStats.dirtyRows === 0}
+              onClick={() => {
+                pushHistory();
+                setSteTracks(steBaseline.map((b) => ({ ...b })));
+                showToast('未保存の変更を破棄しました');
+              }}
+            >
+              変更を破棄
+            </button>
+            <button
+              className={`ds-btn ${steDirtyStats.dirtyRows > 0 ? 'ds-btn-amber' : 'ds-btn-primary'}`}
+              disabled={steDirtyStats.dirtyRows === 0 || steSaving}
+              onClick={handleSaveSte}
+            >
+              <span>
+                {steSaving
+                  ? '書込中...'
+                  : steDirtyStats.dirtyRows > 0
+                  ? `実ファイルへ保存 (${steDirtyStats.dirtyRows}曲 · Ctrl+S)`
+                  : '実ファイルへ保存 (Ctrl+S)'}
+              </span>
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* =========================================================
+          3. MAIN WORKSPACE: LEFT INSPECTOR + EXCEL SPREADSHEET
+          ========================================================= */}
+      <div className="flex-1 flex min-h-0 overflow-hidden">
+        {/* LEFT INSPECTOR (288px) */}
+        <aside
+          className="w-[288px] shrink-0 border-r overflow-y-auto p-3 flex flex-col gap-2.5"
+          style={{ background: 'var(--chassis)', borderColor: 'var(--hairline)' }}
+        >
+          {/* Cover Art */}
+          <div className="flex flex-col gap-1.5">
+            <div
+              className="ds-cover-frame aspect-square w-full max-w-[196px] mx-auto cursor-pointer group flex items-center justify-center"
+              style={{ background: 'var(--tray-inset)' }}
+              onClick={() => coverInputRef.current?.click()}
+              onDragOver={(e) => e.preventDefault()}
+              onDrop={(e) => {
+                e.preventDefault();
+                const file = e.dataTransfer.files[0];
+                if (file && file.type.startsWith('image/')) applyCoverBlob(file, 'ドロップ画像');
+              }}
+              title="クリック・ドロップ・Ctrl+V でジャケット変更"
+            >
+              {activeCoverUrl ? (
+                <img src={activeCoverUrl} alt="Album Cover" className="w-full h-full object-cover block" />
+              ) : (
+                <div className="text-center px-3" style={{ color: 'var(--ink-muted)' }}>
+                  <div className="text-xs font-medium">No Artwork</div>
+                  <div className="text-[10.5px] mt-1">ドロップ / Ctrl+V</div>
+                </div>
+              )}
+              <div
+                className="absolute inset-0 flex flex-col items-center justify-center gap-1 opacity-0 group-hover:opacity-100 transition-opacity duration-150"
+                style={{ background: 'rgba(12, 14, 18, 0.74)', color: '#fff' }}
+              >
+                <span className="text-xs font-medium">画像ドロップ / 選択</span>
+                <span className="text-[10.5px] opacity-80">最大 {optCoverMaxDim || '原寸'}px 自動最適化</span>
+              </div>
+              <input
+                ref={coverInputRef}
+                type="file"
+                accept="image/*"
+                className="hidden"
+                onChange={(e) => {
+                  const f = e.target.files?.[0];
+                  if (f) applyCoverBlob(f, 'ローカル画像');
+                }}
+              />
+            </div>
+
+            <div className="flex items-center justify-between gap-1 text-[11px] ds-mono px-0.5" style={{ color: 'var(--ink-tertiary)' }}>
+              <span className="truncate">{activeCoverMeta}</span>
+              <div className="flex items-center gap-2 shrink-0">
+                <button className="hover:underline cursor-pointer" style={{ color: 'var(--laser)' }} onClick={openCoverSearch}>
+                  ジャケ検索
+                </button>
+                <button className="hover:underline cursor-pointer" style={{ color: 'var(--ink-secondary)' }} onClick={() => coverInputRef.current?.click()}>
+                  変更
+                </button>
+              </div>
+            </div>
+          </div>
+
+          {/* Album Fields */}
+          <div className="flex-1 flex flex-col gap-2 min-w-0">
+            <div>
+              <div className="flex items-center justify-between mb-0.5">
+                <label className="text-[11px] font-medium" style={{ color: 'var(--ink-tertiary)' }}>アルバム名</label>
+                <span className="text-[10px] ds-mono" style={{ color: 'var(--ink-muted)' }}>
+                  {mode === 'cd' ? 'CD全体' : '選択フォルダ'}
+                </span>
+              </div>
+              <input
+                type="text"
+                className="ds-input font-medium"
+                value={inspectorAlbum.album}
+                onChange={(e) => updateInspectorField('album', e.target.value)}
+              />
+            </div>
+
+            <div>
+              <div className="flex items-center justify-between mb-0.5">
+                <label className="text-[11px] font-medium" style={{ color: 'var(--ink-tertiary)' }}>アルバムアーティスト</label>
+                <button
+                  className="text-[11px] hover:underline cursor-pointer"
+                  style={{ color: 'var(--laser)' }}
+                  onClick={() => {
+                    updateCells((row) => {
+                      row.artist = inspectorAlbum.albumArtist;
+                    });
+                    showToast('表示中トラックのアーティストを統一しました');
+                  }}
+                >
+                  全曲へ反映
+                </button>
+              </div>
+              <input
+                type="text"
+                className="ds-input"
+                value={inspectorAlbum.albumArtist}
+                onChange={(e) => updateInspectorField('albumArtist', e.target.value)}
+              />
+            </div>
+
+            {/* Sort Tags */}
+            <div className="p-2 rounded-md border space-y-1.5" style={{ background: 'var(--deck)', borderColor: 'var(--hairline)' }}>
+              <div className="flex items-center justify-between">
+                <span className="text-[10.5px] font-semibold" style={{ color: 'var(--ink-secondary)' }}>Sortタグ（並び替え用）</span>
+                <button className="text-[10.5px] hover:underline cursor-pointer" style={{ color: 'var(--laser)' }} onClick={handleAutoSort}>
+                  読み自動補完
+                </button>
+              </div>
+              <div className="grid grid-cols-2 gap-1.5">
+                <div>
+                  <label className="block text-[10px] mb-0.5 ds-mono" style={{ color: 'var(--ink-tertiary)' }}>ARTISTSORT</label>
+                  <input
+                    type="text"
+                    className="ds-input h-[26px] text-[11.5px]"
+                    value={inspectorAlbum.artistSort}
+                    onChange={(e) => updateInspectorField('artistSort', e.target.value)}
+                  />
+                </div>
+                <div>
+                  <label className="block text-[10px] mb-0.5 ds-mono" style={{ color: 'var(--ink-tertiary)' }}>ALBUMSORT</label>
+                  <input
+                    type="text"
+                    className="ds-input h-[26px] text-[11.5px]"
+                    value={inspectorAlbum.albumSort}
+                    onChange={(e) => updateInspectorField('albumSort', e.target.value)}
+                  />
+                </div>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2">
+              <div>
+                <label className="block text-[11px] font-medium mb-0.5" style={{ color: 'var(--ink-tertiary)' }}>発売年</label>
+                <input
+                  type="text"
+                  className="ds-input ds-mono"
+                  maxLength={4}
+                  value={inspectorAlbum.year}
+                  onChange={(e) => updateInspectorField('year', e.target.value)}
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] font-medium mb-0.5" style={{ color: 'var(--ink-tertiary)' }}>ジャンル</label>
+                <input
+                  type="text"
+                  className="ds-input"
+                  value={inspectorAlbum.genre}
+                  onChange={(e) => updateInspectorField('genre', e.target.value)}
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-3 gap-2">
+              <div>
+                <label className="block text-[11px] font-medium mb-0.5" style={{ color: 'var(--ink-tertiary)' }}>Disc</label>
+                <input
+                  type="text"
+                  className="ds-input ds-mono text-center"
+                  value={inspectorAlbum.disc}
+                  onChange={(e) => updateInspectorField('disc', e.target.value)}
+                />
+              </div>
+              <div className="col-span-2">
+                <label className="block text-[11px] font-medium mb-0.5" style={{ color: 'var(--ink-tertiary)' }}>規格品番</label>
+                <input
+                  type="text"
+                  className="ds-input ds-mono"
+                  value={inspectorAlbum.catalog}
+                  onChange={(e) => updateInspectorField('catalog', e.target.value)}
+                />
+              </div>
+            </div>
+
+            {/* Live Output Path / Real File Spec */}
+            <div className="mt-0.5 p-2 rounded-md border space-y-1" style={{ background: 'var(--tray-inset)', borderColor: 'var(--hairline)' }}>
+              <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5">
+                <span className="text-[11px] font-medium whitespace-nowrap" style={{ color: 'var(--ink-tertiary)' }}>
+                  {mode === 'cd' ? '出力パスプレビュー' : '実ファイル情報'}
+                </span>
+                <span className="text-[10.5px] ds-mono whitespace-nowrap" style={{ color: 'var(--accurate)' }}>
+                  {mode === 'cd'
+                    ? `${activeCodec?.shortName || 'FLAC'}${optWriteCue ? ' · CUE付' : ''}`
+                    : activeSteRow?.spec || '—'}
+                </span>
+              </div>
+              <div className="text-[11px] ds-mono break-all leading-relaxed" style={{ color: 'var(--ink-secondary)' }}>
+                {pathPreviewText}
+              </div>
+            </div>
+          </div>
+        </aside>
+
+        {/* RIGHT: EXCEL SPREADSHEET WORKBENCH */}
+        <main className="flex-1 flex flex-col min-w-0 min-h-0" style={{ background: 'var(--deck)' }}>
+          {/* Excel Utility Toolbar */}
+          <div
+            className="shrink-0 flex flex-wrap items-center justify-between gap-1.5 px-2.5 py-1.5 border-b"
+            style={{ background: 'var(--deck-elevated)', borderColor: 'var(--hairline)' }}
+          >
+            <div className="flex flex-wrap items-center gap-1">
+              <button className="ds-btn px-2" disabled={undoStack.length === 0} onClick={doUndo} title="元に戻す (Ctrl+Z)">↶</button>
+              <button className="ds-btn px-2" disabled={redoStack.length === 0} onClick={doRedo} title="やり直す (Ctrl+Y)">↷</button>
+              <div className="h-4 w-px mx-0.5" style={{ background: 'var(--hairline)' }} />
+              <button className="ds-btn" onClick={handleZenkakuToHankaku} disabled={visibleRows.length === 0}>
+                <span className="ds-mono text-[11px] px-1 rounded" style={{ background: 'var(--laser-soft)', color: 'var(--laser)' }}>Ａ→A</span>
+                <span>全角→半角</span>
+              </button>
+              <button className="ds-btn" onClick={handleRenumber} disabled={visibleRows.length === 0}>
+                <span className="ds-mono text-[11px]" style={{ color: 'var(--ink-tertiary)' }}>01..</span>
+                <span>連番</span>
+              </button>
+              <button className="ds-btn" onClick={() => setReplaceOpen((v) => !v)} disabled={visibleRows.length === 0}>
+                <span>一括置換</span>
+              </button>
+            </div>
+
+            <div className="flex items-center gap-2.5 text-xs">
+              <label className="inline-flex items-center gap-1 text-[11.5px] cursor-pointer" style={{ color: 'var(--ink-secondary)' }}>
+                <input type="checkbox" checked={showComposer} onChange={(e) => setShowComposer(e.target.checked)} className="accent-[var(--laser)]" />
+                <span>作曲</span>
+              </label>
+              <label className="inline-flex items-center gap-1 text-[11.5px] cursor-pointer" style={{ color: 'var(--ink-secondary)' }}>
+                <input type="checkbox" checked={showSort} onChange={(e) => setShowSort(e.target.checked)} className="accent-[var(--laser)]" />
+                <span>Sort(読み)</span>
+              </label>
+              {mode === 'ste' && (
+                <label className="inline-flex items-center gap-1 text-[11.5px] cursor-pointer" style={{ color: 'var(--ink-secondary)' }}>
+                  <input type="checkbox" checked={showFilename} onChange={(e) => setShowFilename(e.target.checked)} className="accent-[var(--laser)]" />
+                  <span>ファイル名</span>
+                </label>
+              )}
+            </div>
+          </div>
+
+          {/* Formula Bar */}
+          <div className="h-9 shrink-0 flex items-center gap-2 px-2.5 border-b" style={{ background: 'var(--deck)', borderColor: 'var(--hairline)' }}>
+            <div
+              className="w-16 h-6 flex items-center justify-center rounded text-[11.5px] ds-mono font-semibold shrink-0 border"
+              style={{ background: 'var(--tray-inset)', borderColor: 'var(--hairline)', color: 'var(--ink-secondary)' }}
+            >
+              {formulaAddr}
+            </div>
+            <span className="text-xs italic font-serif px-0.5 select-none shrink-0" style={{ color: 'var(--ink-tertiary)' }}>fx</span>
+            <input
+              type="text"
+              className="flex-1 h-7 px-2 text-[13px] rounded border-0 outline-none"
+              style={{ background: 'var(--tray-inset)', color: 'var(--ink-primary)' }}
+              placeholder="セルを選択して編集（矢印キー・右下ハンドルでオートフィル・ExcelからCtrl+V貼付）"
+              value={formulaValue}
+              disabled={!activeRow || !activeCol || ripping}
+              onChange={(e) => {
+                const v = e.target.value;
+                if (editing) {
+                  setEditing({ ...editing, value: v });
+                } else if (activeCol) {
+                  updateCells((row, rIdx) => {
+                    if (rIdx < bounds.r1 || rIdx > bounds.r2) return;
+                    for (let c = bounds.c1; c <= bounds.c2; c++) {
+                      (row as unknown as Record<string, unknown>)[editableCols[c].key] = v;
+                    }
+                  });
+                }
+              }}
+            />
+          </div>
+
+          {/* Search & Replace Bar */}
+          {replaceOpen && (
+            <div className="shrink-0 flex flex-wrap items-center gap-2 px-3 py-2 border-b" style={{ background: 'var(--mica-bar)', borderColor: 'var(--hairline)' }}>
+              <input className="ds-input w-44" placeholder="検索文字列..." value={findText} onChange={(e) => setFindText(e.target.value)} />
+              <span className="text-xs" style={{ color: 'var(--ink-tertiary)' }}>→</span>
+              <input className="ds-input w-44" placeholder="置換後..." value={replaceText} onChange={(e) => setReplaceText(e.target.value)} />
+              <select className="ds-select" value={replaceScope} onChange={(e) => setReplaceScope(e.target.value as 'all' | ColKey)}>
+                <option value="all">すべての列</option>
+                <option value="title">タイトル列</option>
+                <option value="artist">アーティスト列</option>
+                <option value="composer">作曲列</option>
+                <option value="titleSort">Sort(読み)列</option>
+              </select>
+              <button className="ds-btn ds-btn-subtle" onClick={handleDoReplace}>すべて置換</button>
+              <button className="ds-btn ml-auto px-2" onClick={() => setReplaceOpen(false)}>✕</button>
+            </div>
+          )}
+
+          {/* Spreadsheet Grid */}
+          <div
+            ref={gridWrapRef}
+            className="ds-grid-wrap flex-1 min-h-0"
+            tabIndex={0}
+            onKeyDown={handleGridKeyDown}
+          >
+            {visibleRows.length === 0 ? (
+              <div className="h-full flex flex-col items-center justify-center gap-3 p-8 text-center">
+                <div className="text-[15px] font-semibold" style={{ color: 'var(--ink-primary)' }}>
+                  {mode === 'cd' ? '音楽CDが読み込まれていません' : 'フォルダが選択されていません'}
+                </div>
+                <p className="text-[12.5px] max-w-md m-0 leading-relaxed" style={{ color: 'var(--ink-secondary)' }}>
+                  {mode === 'cd'
+                    ? '光学ドライブに音楽CDを挿入して「再読込」を押すと、MusicBrainz・freedb日本語・GnuDBから自動で曲名とジャケットを取得します。'
+                    : '「フォルダを開く」から既存のFLAC・MP3・M4Aフォルダを選ぶと、Excel感覚でタグとファイル名を一括編集できます。'}
+                </p>
+                <div className="flex items-center gap-2 mt-1">
+                  {mode === 'cd' ? (
+                    <>
+                      <button className="ds-btn ds-btn-primary" onClick={() => (selectedDrive ? scanDrive(selectedDrive) : refreshEnvironment())}>
+                        ドライブを再スキャン
+                      </button>
+                      <button className="ds-btn ds-btn-subtle h-[33px]" onClick={() => setMode('ste')}>
+                        フォルダタグ編集モードへ
+                      </button>
+                    </>
+                  ) : (
+                    <button className="ds-btn ds-btn-primary" onClick={handleOpenSteFolder}>
+                      音楽フォルダを開く...
+                    </button>
+                  )}
+                </div>
+              </div>
+            ) : (
+              <table className="ds-table">
+                <thead>
+                  <tr>
+                    <th style={{ width: '34px', textAlign: 'center', padding: 0 }}>
+                      <input
+                        type="checkbox"
+                        className="accent-[var(--laser)] cursor-pointer align-middle"
+                        checked={visibleRows.every((r) => ('checked' in r ? r.checked !== false : true))}
+                        onChange={(e) => {
+                          const v = e.target.checked;
+                          updateCells((row) => {
+                            row.checked = v;
+                          }, false);
+                        }}
+                      />
+                    </th>
+                    <th style={{ width: '34px', textAlign: 'center', padding: 0 }} title="試聴">▶</th>
+                    {editableCols.map((col) => (
+                      <th key={col.key} style={{ width: col.width, textAlign: col.align || 'left' }}>
+                        <span className="ds-mono mr-1" style={{ color: 'var(--ink-muted)', fontWeight: 400 }}>{col.letter}</span>
+                        {col.label}
+                      </th>
+                    ))}
+                    <th style={{ width: '58px', textAlign: 'right' }}>時間</th>
+                    <th style={{ width: mode === 'cd' ? '164px' : '136px' }}>
+                      {mode === 'cd' ? 'リッピング / AR状態' : '実ファイル同期'}
+                    </th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {visibleRows.map((row, r) => {
+                    const rowDirty = countRowDirty(row, r);
+                    const isChecked = 'checked' in row ? row.checked !== false : true;
+                    const justSaved = 'justSaved' in row && row.justSaved;
+                    const lockedErr = 'lockedError' in row ? row.lockedError : '';
+                    const isPlayingThis = playingTrack?.id === row.id && !isPaused;
+
+                    return (
+                      <tr
+                        key={row.id}
+                        className={[
+                          !isChecked ? 'row-unchecked' : '',
+                          rowDirty > 0 ? 'row-dirty' : '',
+                          justSaved ? 'row-just-saved' : '',
+                          lockedErr ? 'row-locked' : '',
+                        ].join(' ')}
+                      >
+                        <td style={{ textAlign: 'center' }}>
+                          <input
+                            type="checkbox"
+                            className="accent-[var(--laser)] cursor-pointer align-middle"
+                            checked={isChecked}
+                            onChange={(e) => {
+                              const v = e.target.checked;
+                              updateCells((item, i) => {
+                                if (i === r) item.checked = v;
+                              }, false);
+                            }}
+                          />
+                        </td>
+
+                        <td style={{ textAlign: 'center' }}>
+                          <button
+                            className={`ds-play-btn ${isPlayingThis ? 'playing' : ''}`}
+                            onClick={() => handleTogglePlay(row)}
+                            title={mode === 'ste' ? '実ファイルを試聴' : '取り込み後に試聴可能'}
+                          >
+                            {isPlayingThis ? '❚❚' : '▶'}
+                          </button>
+                        </td>
+
+                        {editableCols.map((col, c) => {
+                          const curVal = getCellVal(row, col.key);
+                          const baseVal = getBaseCellVal(row, col.key, r);
+                          const dirty = curVal !== baseVal;
+                          const isActive = active.r === r && active.c === c;
+                          const inRange = r >= bounds.r1 && r <= bounds.r2 && c >= bounds.c1 && c <= bounds.c2;
+                          const isEditingThis = editing?.r === r && editing?.c === c;
+                          const isFillPrev =
+                            fillDrag &&
+                            c === fillDrag.col &&
+                            r !== fillDrag.startR &&
+                            r >= Math.min(fillDrag.startR, fillDrag.endR) &&
+                            r <= Math.max(fillDrag.startR, fillDrag.endR);
+
+                          return (
+                            <td
+                              key={col.key}
+                              className={[
+                                dirty ? 'cell-dirty' : '',
+                                inRange ? 'cell-in-range' : '',
+                                isActive && !isEditingThis ? 'cell-active' : '',
+                                isEditingThis ? 'cell-editing' : '',
+                                isFillPrev ? 'cell-fill-preview' : '',
+                              ].join(' ')}
+                              onMouseDown={(e) => {
+                                if ((e.target as HTMLElement).classList.contains('ds-fill-handle')) return;
+                                if (editing && !(editing.r === r && editing.c === c)) {
+                                  commitCellEdit(editing.value, 0, 0);
+                                }
+                                if (e.shiftKey) setActive({ r, c });
+                                else {
+                                  setActive({ r, c });
+                                  setAnchor({ r, c });
+                                  setIsSelecting(true);
+                                }
+                              }}
+                              onMouseEnter={() => {
+                                if (fillDrag) {
+                                  setFillDrag((prev) => (prev ? { ...prev, endR: r } : null));
+                                  return;
+                                }
+                                if (isSelecting) setActive({ r, c });
+                              }}
+                              onDoubleClick={() => {
+                                if (!ripping) setEditing({ r, c, original: curVal, value: curVal });
+                              }}
+                            >
+                              {isEditingThis ? (
+                                <input
+                                  autoFocus
+                                  className={`ds-cell-editor ${col.mono ? 'ds-mono' : ''} ${col.align === 'center' ? 'text-center' : ''}`}
+                                  value={editing.value}
+                                  onChange={(e) => setEditing({ ...editing, value: e.target.value })}
+                                  onKeyDown={(e) => {
+                                    if (e.key === 'Enter') { e.preventDefault(); commitCellEdit(editing.value, 1, 0); }
+                                    else if (e.key === 'Tab') { e.preventDefault(); commitCellEdit(editing.value, 0, e.shiftKey ? -1 : 1); }
+                                    else if (e.key === 'Escape') { e.preventDefault(); setEditing(null); }
+                                  }}
+                                  onBlur={() => commitCellEdit(editing.value, 0, 0)}
+                                />
+                              ) : (
+                                <>
+                                  <div
+                                    className={`ds-cell-inner ${col.mono ? 'ds-mono' : ''} ${col.align === 'center' ? 'justify-center' : ''}`}
+                                    style={{ color: col.key === 'num' ? 'var(--ink-tertiary)' : col.key === 'filename' ? 'var(--ink-secondary)' : undefined }}
+                                    title={dirty ? `未保存の編集\n変更前: ${baseVal || '(空)'}\n変更後: ${curVal || '(空)'}` : curVal}
+                                  >
+                                    <span className={`truncate block ${col.align === 'center' ? 'text-center' : 'w-full'}`}>{curVal}</span>
+                                  </div>
+                                  {r === bounds.r2 && c === bounds.c2 && !ripping && (
+                                    <div
+                                      className="ds-fill-handle"
+                                      title="ドラッグまたはダブルクリックでオートフィル"
+                                      onMouseDown={(e) => {
+                                        e.stopPropagation();
+                                        e.preventDefault();
+                                        setFillDrag({ startR: r, endR: r, col: c });
+                                      }}
+                                      onDoubleClick={(e) => {
+                                        e.stopPropagation();
+                                        if (r < visibleRows.length - 1) {
+                                          const seed = curVal;
+                                          const isNum = col.key === 'num' && /^\d+$/.test(seed);
+                                          const baseN = isNum ? parseInt(seed, 10) : 0;
+                                          updateCells((item, idx) => {
+                                            if (idx <= r) return;
+                                            (item as unknown as Record<string, unknown>)[col.key] = isNum
+                                              ? String(baseN + (idx - r)).padStart(2, '0')
+                                              : seed;
+                                          });
+                                          showToast(`下端までオートフィル適用（${visibleRows.length - 1 - r}セル）`);
+                                        }
+                                      }}
+                                    />
+                                  )}
+                                </>
+                              )}
+                            </td>
+                          );
+                        })}
+
+                        <td>
+                          <div className="ds-cell-inner ds-mono justify-end" style={{ color: 'var(--ink-tertiary)', cursor: 'default' }}>
+                            {row.duration}
+                          </div>
+                        </td>
+
+                        {/* Mode-specific status column */}
+                        <td>
+                          {mode === 'cd' ? (
+                            (() => {
+                              const tr = row as CdTrackRow;
+                              if (!tr.checked) return <div className="ds-cell-inner text-[11.5px]" style={{ color: 'var(--ink-muted)' }}>スキップ</div>;
+                              if (tr.status === 'ready') return <div className="ds-cell-inner text-[11.5px]" style={{ color: 'var(--ink-tertiary)' }}>待機中</div>;
+                              if (tr.status === 'reading' || tr.status === 'retry') {
+                                return (
+                                  <div className="ds-cell-inner text-[11.5px] ds-mono gap-2">
+                                    <div className="ds-progress-track">
+                                      <div className="ds-progress-fill" style={{ width: `${tr.progress}%`, background: tr.status === 'retry' ? 'var(--retry)' : 'var(--laser)' }} />
+                                    </div>
+                                    <span style={{ color: tr.status === 'retry' ? 'var(--retry)' : 'var(--ink-secondary)' }}>
+                                      {tr.status === 'retry' ? 'C2再読' : tr.speed}
+                                    </span>
+                                  </div>
+                                );
+                              }
+                              if (tr.status === 'encoding') {
+                                return (
+                                  <div className="ds-cell-inner text-[11.5px] ds-mono gap-2">
+                                    <div className="ds-progress-track">
+                                      <div className="ds-progress-fill" style={{ width: `${tr.progress}%`, background: 'var(--accurate)' }} />
+                                    </div>
+                                    <span>{activeCodec?.shortName || 'FLAC'}</span>
+                                  </div>
+                                );
+                              }
+                              return (
+                                <div className="ds-cell-inner text-[11.5px] ds-mono justify-between w-full">
+                                  <span style={{ color: 'var(--accurate)' }}>✓ {tr.arText}</span>
+                                  <span style={{ color: 'var(--ink-tertiary)' }}>{tr.ratio}</span>
+                                </div>
+                              );
+                            })()
+                          ) : lockedErr ? (
+                            <div className="ds-cell-inner text-[11px]" style={{ color: 'var(--fault)' }} title={lockedErr}>
+                              <span className="truncate font-medium">● 書込失敗</span>
+                            </div>
+                          ) : justSaved ? (
+                            <div className="ds-cell-inner text-[11.5px] font-medium" style={{ color: 'var(--accurate)' }}>✓ 保存済</div>
+                          ) : rowDirty > 0 ? (
+                            <div className="ds-cell-inner text-[11.5px] ds-mono justify-between w-full">
+                              <span style={{ color: 'var(--retry)' }}>● 未保存 ({rowDirty})</span>
+                              <button
+                                className="text-[11px] px-1 hover:underline cursor-pointer"
+                                style={{ color: 'var(--ink-secondary)', background: 'transparent', border: 'none' }}
+                                title="この行を実ファイルの状態へ戻す"
+                                onClick={() => {
+                                  const b = steBaselineMap.get(row.id);
+                                  if (!b) return;
+                                  pushHistory();
+                                  setSteTracks((prev) => prev.map((t) => (t.id === row.id ? { ...b } : t)));
+                                  showToast('選択行を実ファイルの状態へ戻しました');
+                                }}
+                              >
+                                ↩
+                              </button>
+                            </div>
+                          ) : (
+                            <div className="ds-cell-inner text-[11.5px]" style={{ color: 'var(--ink-muted)' }}>同期済</div>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            )}
+          </div>
+
+          {/* Mini Real Audio Audition Player */}
+          {playingTrack && (
+            <div className="h-10 shrink-0 flex items-center gap-3 px-3 border-t" style={{ background: 'var(--deck-elevated)', borderColor: 'var(--hairline)' }}>
+              <button
+                className="ds-play-btn playing shrink-0"
+                onClick={() => {
+                  const a = audioRef.current;
+                  if (!a) return;
+                  if (a.paused) { a.play(); setIsPaused(false); }
+                  else { a.pause(); setIsPaused(true); }
+                }}
+              >
+                {isPaused ? '▶' : '❚❚'}
+              </button>
+              <div className="min-w-0 w-44 shrink-0">
+                <div className="text-[12px] font-medium truncate">{playingTrack.title}</div>
+                <div className="text-[10.5px] truncate" style={{ color: 'var(--ink-tertiary)' }}>{playingTrack.artist}</div>
+              </div>
+              <span className="text-[11px] ds-mono shrink-0" style={{ color: 'var(--ink-tertiary)' }}>{formatDuration(playCur)}</span>
+              <input
+                type="range"
+                min={0}
+                max={Math.max(1, playDur)}
+                value={playCur}
+                className="flex-1 accent-[var(--laser)] cursor-pointer h-1"
+                onChange={(e) => {
+                  const v = Number(e.target.value);
+                  if (audioRef.current) audioRef.current.currentTime = v;
+                  setPlayCur(v);
+                }}
+              />
+              <span className="text-[11px] ds-mono shrink-0" style={{ color: 'var(--ink-tertiary)' }}>{formatDuration(playDur)}</span>
+              <input
+                type="range"
+                min={0}
+                max={1}
+                step={0.05}
+                value={playVol}
+                className="w-16 accent-[var(--laser)] cursor-pointer h-1"
+                onChange={(e) => {
+                  const v = Number(e.target.value);
+                  setPlayVol(v);
+                  if (audioRef.current) audioRef.current.volume = v;
+                }}
+              />
+              <button
+                className="ds-btn px-1.5 text-xs"
+                onClick={() => {
+                  audioRef.current?.pause();
+                  setPlayingTrack(null);
+                }}
+              >
+                ✕
+              </button>
+            </div>
+          )}
+        </main>
+      </div>
+
+      {/* =========================================================
+          4. STATUS BAR (30px)
+          ========================================================= */}
+      <footer
+        className="h-[30px] shrink-0 flex items-center justify-between px-3 border-t text-[11.5px] select-none"
+        style={{ background: 'var(--mica-bar)', borderColor: 'var(--hairline)', color: 'var(--ink-secondary)' }}
+      >
+        <div className="flex items-center gap-3 min-w-0 truncate">
+          <span className="inline-flex items-center gap-1.5 shrink-0">
+            <span className="w-1.5 h-1.5 rounded-full" style={{ background: mode === 'ste' && steDirtyStats.dirtyRows > 0 ? 'var(--retry)' : 'var(--accurate)' }} />
+            <span>
+              {mode === 'cd'
+                ? activeDriveObj
+                  ? `AR v2 · Offset ${activeDriveObj.readOffset >= 0 ? '+' : ''}${activeDriveObj.readOffset}${activeDriveObj.offsetVerified ? '自動' : ''}`
+                  : 'AR v2 待機'
+                : steDirtyStats.dirtyRows > 0
+                ? `未保存 ${steDirtyStats.dirtyRows}ファイル`
+                : '実ファイル同期済'}
+            </span>
+          </span>
+          <span className="hidden sm:inline" style={{ color: 'var(--hairline-strong)' }}>|</span>
+          <span className="ds-mono truncate" style={{ color: 'var(--laser)' }}>{statusMsg || (activeCodec?.name ?? 'FLAC 1.5')}</span>
+        </div>
+        <div className="flex items-center gap-3 shrink-0 ds-mono">
+          <span style={{ color: 'var(--ink-tertiary)' }}>
+            {visibleRows.length > 0 ? `${(bounds.r2 - bounds.r1 + 1) * (bounds.c2 - bounds.c1 + 1)}セル選択` : '0件'}
+          </span>
+          <span style={{ color: 'var(--hairline-strong)' }}>|</span>
+          <span>{selectedRows.length}曲 · {formatDuration(totalSec)}</span>
+        </div>
+      </footer>
+
+      {/* =========================================================
+          SETTINGS & ENCODER PLUGINS DRAWER
+          ========================================================= */}
+      {settingsOpen && (
+        <>
+          <div className="fixed inset-0 z-30" style={{ background: 'rgba(0,0,0,0.45)' }} onClick={() => setSettingsOpen(false)} />
+          <aside
+            className="fixed top-0 right-0 bottom-0 w-[380px] max-w-[94vw] z-40 flex flex-col border-l"
+            style={{ background: 'var(--deck)', borderColor: 'var(--hairline-strong)', boxShadow: 'var(--panel-shadow)' }}
+          >
+            <div className="h-12 shrink-0 flex items-center justify-between px-4 border-b" style={{ borderColor: 'var(--hairline)' }}>
+              <h2 className="text-sm font-semibold">設定・エンコーダプラグイン</h2>
+              <button className="ds-btn px-2" onClick={() => setSettingsOpen(false)}>✕</button>
+            </div>
+            <div className="flex-1 overflow-y-auto p-4 space-y-4 text-[12.5px]">
+              <section className="space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <h3 className="text-[11.5px] font-semibold" style={{ color: 'var(--ink-tertiary)' }}>エンコーダ (encoders\)</h3>
+                  <button className="text-[11px] hover:underline cursor-pointer" style={{ color: 'var(--laser)' }} onClick={() => openFolderInExplorer(encodersDir)}>
+                    フォルダを開く
+                  </button>
+                </div>
+                <div className="space-y-1.5 ds-mono text-[11.5px]">
+                  {encoders.map((enc) => (
+                    <div
+                      key={enc.id}
+                      className="p-2 rounded border flex items-center justify-between gap-2"
+                      style={{ background: 'var(--tray-inset)', borderColor: 'var(--hairline)' }}
+                    >
+                      <div className="min-w-0">
+                        <div className="font-semibold truncate">{enc.executable} <span className="font-normal" style={{ color: 'var(--ink-tertiary)' }}>({enc.shortName})</span></div>
+                        <div className="text-[10.5px] truncate" style={{ color: 'var(--ink-tertiary)' }}>{enc.description}</div>
+                      </div>
+                      <span
+                        className="px-1.5 py-0.5 rounded text-[10px] shrink-0"
+                        style={{
+                          background: enc.available ? 'var(--accurate-soft)' : 'var(--hairline)',
+                          color: enc.available ? 'var(--accurate)' : 'var(--ink-muted)',
+                        }}
+                      >
+                        {enc.available ? '有効' : '未配置'}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </section>
+
+              <div className="h-px" style={{ background: 'var(--hairline)' }} />
+
+              <section className="space-y-2.5">
+                <h3 className="text-[11.5px] font-semibold" style={{ color: 'var(--ink-tertiary)' }}>リッピング・自動化</h3>
+                <div className="flex items-center justify-between">
+                  <span>FLAC 並列スレッド (-j)</span>
+                  <select className="ds-select ds-mono" value={threads} onChange={(e) => setThreads(Number(e.target.value))}>
+                    <option value={8}>8 スレッド</option>
+                    <option value={4}>4 スレッド</option>
+                    <option value={2}>2 スレッド</option>
+                  </select>
+                </div>
+                <label className="flex items-center justify-between cursor-pointer">
+                  <span>完了時にトレイ自動排出</span>
+                  <input type="checkbox" checked={optAutoEject} onChange={(e) => setOptAutoEject(e.target.checked)} className="accent-[var(--laser)]" />
+                </label>
+                <label className="flex items-center justify-between cursor-pointer">
+                  <span>CUEシート (.cue) を自動生成</span>
+                  <input type="checkbox" checked={optWriteCue} onChange={(e) => setOptWriteCue(e.target.checked)} className="accent-[var(--laser)]" />
+                </label>
+                <label className="flex items-center justify-between cursor-pointer">
+                  <span>AccurateRip v2 + セキュア再読込</span>
+                  <input type="checkbox" checked={optAccurateRip} onChange={(e) => setOptAccurateRip(e.target.checked)} className="accent-[var(--laser)]" />
+                </label>
+              </section>
+
+              <div className="h-px" style={{ background: 'var(--hairline)' }} />
+
+              <section className="space-y-2.5">
+                <h3 className="text-[11.5px] font-semibold" style={{ color: 'var(--ink-tertiary)' }}>ジャケット最適化</h3>
+                <div className="flex items-center justify-between">
+                  <span>最大リサイズ解像度</span>
+                  <select className="ds-select ds-mono" value={optCoverMaxDim} onChange={(e) => setOptCoverMaxDim(Number(e.target.value))}>
+                    <option value={1000}>1000×1000 px（推奨）</option>
+                    <option value={1400}>1400×1400 px</option>
+                    <option value={0}>リサイズしない</option>
+                  </select>
+                </div>
+                <label className="flex items-center justify-between cursor-pointer">
+                  <span>folder.jpg も同時保存</span>
+                  <input type="checkbox" checked={optFolderJpg} onChange={(e) => setOptFolderJpg(e.target.checked)} className="accent-[var(--laser)]" />
+                </label>
+              </section>
+
+              <div className="h-px" style={{ background: 'var(--hairline)' }} />
+
+              <section className="space-y-2">
+                <h3 className="text-[11.5px] font-semibold" style={{ color: 'var(--ink-tertiary)' }}>出力フォルダ・命名規則</h3>
+                <div className="flex gap-1.5">
+                  <input className="ds-input ds-mono flex-1" value={outputBaseDir} onChange={(e) => setOutputBaseDir(e.target.value)} />
+                  <button
+                    className="ds-btn ds-btn-subtle"
+                    onClick={async () => {
+                      const d = await pickFolderDialog('出力先フォルダを選択');
+                      if (d) setOutputBaseDir(d);
+                    }}
+                  >
+                    参照
+                  </button>
+                </div>
+                <input className="ds-input ds-mono" value={pathPattern} onChange={(e) => setPathPattern(e.target.value)} />
+              </section>
+            </div>
+            <div className="p-3 border-t flex justify-end" style={{ borderColor: 'var(--hairline)' }}>
+              <button className="ds-btn ds-btn-primary h-8 text-xs" onClick={() => setSettingsOpen(false)}>完了</button>
+            </div>
+          </aside>
+        </>
+      )}
+
+      {/* MANUAL SEARCH MODAL */}
+      {searchModalOpen && (
+        <div className="fixed inset-0 z-40 flex items-center justify-center p-4" style={{ background: 'rgba(0,0,0,0.56)' }}>
+          <div className="w-full max-w-lg rounded-lg border overflow-hidden" style={{ background: 'var(--deck)', borderColor: 'var(--hairline-strong)', boxShadow: 'var(--panel-shadow)' }}>
+            <div className="h-11 flex items-center justify-between px-4 border-b" style={{ borderColor: 'var(--hairline)' }}>
+              <span className="text-[13px] font-semibold">規格品番 / iTunes JP / MusicBrainz 検索</span>
+              <button className="ds-btn px-2" onClick={() => setSearchModalOpen(false)}>✕</button>
+            </div>
+            <div className="p-4 space-y-3">
+              <div className="flex gap-2">
+                <input
+                  className="ds-input flex-1"
+                  placeholder="アルバム名・アーティスト名・規格品番"
+                  value={manualQuery}
+                  onChange={(e) => setManualQuery(e.target.value)}
+                  onKeyDown={(e) => e.key === 'Enter' && runManualSearch()}
+                />
+                <button className="ds-btn ds-btn-primary h-[29px] text-xs px-3" onClick={runManualSearch} disabled={manualLoading}>
+                  {manualLoading ? '検索中...' : '検索'}
+                </button>
+              </div>
+              <div className="space-y-1.5 max-h-64 overflow-y-auto">
+                {manualResults.map((m, idx) => (
+                  <button
+                    key={`${m.releaseId}_${idx}`}
+                    className="w-full text-left p-2.5 rounded-md border flex items-center justify-between gap-3 cursor-pointer"
+                    style={{ background: 'var(--tray-inset)', borderColor: 'var(--hairline)' }}
+                    onClick={async () => {
+                      await applyCandidate(m, toc);
+                      setSearchModalOpen(false);
+                      showToast(`${m.sourceLabel} から「${m.album}」を適用しました`, 'accurate');
+                    }}
+                  >
+                    <div className="min-w-0">
+                      <div className="text-[13px] font-medium truncate">{m.album}</div>
+                      <div className="text-[11.5px] truncate" style={{ color: 'var(--ink-secondary)' }}>
+                        {m.albumArtist} · <span className="ds-mono">{m.year} · {m.tracks.length}曲</span>
+                      </div>
+                    </div>
+                    <span className="shrink-0 text-[11px] ds-mono px-2 py-0.5 rounded" style={{ background: 'var(--laser-soft)', color: 'var(--laser)' }}>
+                      {m.sourceLabel}
+                    </span>
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* COVER CANDIDATES MODAL */}
+      {coverModalOpen && (
+        <div className="fixed inset-0 z-40 flex items-center justify-center p-4" style={{ background: 'rgba(0,0,0,0.56)' }}>
+          <div className="w-full max-w-lg rounded-lg border overflow-hidden" style={{ background: 'var(--deck)', borderColor: 'var(--hairline-strong)', boxShadow: 'var(--panel-shadow)' }}>
+            <div className="h-11 flex items-center justify-between px-4 border-b" style={{ borderColor: 'var(--hairline)' }}>
+              <span className="text-[13px] font-semibold">ジャケット候補（Cover Art Archive / iTunes JP）</span>
+              <button className="ds-btn px-2" onClick={() => setCoverModalOpen(false)}>✕</button>
+            </div>
+            <div className="p-4">
+              {coverLoading ? (
+                <div className="py-10 text-center text-xs" style={{ color: 'var(--ink-tertiary)' }}>高画質ジャケットを検索中...</div>
+              ) : coverCandidates.length === 0 ? (
+                <div className="py-10 text-center text-xs" style={{ color: 'var(--ink-tertiary)' }}>候補が見つかりませんでした（画像を直接ドロップまたは Ctrl+V で貼付できます）</div>
+              ) : (
+                <div className="grid grid-cols-3 gap-3 max-h-72 overflow-y-auto">
+                  {coverCandidates.map((c, idx) => (
+                    <button
+                      key={idx}
+                      className="text-left rounded-md border p-1.5 cursor-pointer"
+                      style={{ background: 'var(--tray-inset)', borderColor: 'var(--hairline)' }}
+                      onClick={async () => {
+                        try {
+                          const res = await fetchCoverResized(c.url, optCoverMaxDim);
+                          const info = `${res.width}×${res.height} · ${c.source}`;
+                          if (mode === 'cd') {
+                            setCdCoverUrl(res.dataUrl);
+                            setCdCoverMeta(info);
+                          } else if (activeSteRow) {
+                            const folder = activeSteRow.folder;
+                            setSteTracks((prev) =>
+                              prev.map((t) =>
+                                t.folder === folder ? { ...t, coverDataUrl: res.dataUrl, coverInfo: info, coverChanged: true } : t
+                              )
+                            );
+                          }
+                          setCoverModalOpen(false);
+                          showToast(`ジャケットを取得・最適化しました (${res.width}×${res.height})`, 'accurate');
+                        } catch (err) {
+                          showToast(String(err), 'fault');
+                        }
+                      }}
+                    >
+                      <div className="ds-cover-frame aspect-square w-full mb-1.5">
+                        {c.dataUrl && <img src={c.dataUrl} alt={c.label} className="w-full h-full object-cover block" />}
+                      </div>
+                      <div className="text-[11.5px] font-medium truncate">{c.label}</div>
+                      <div className="text-[10.5px] ds-mono truncate" style={{ color: 'var(--ink-tertiary)' }}>{c.source}</div>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* STE FILENAME <-> TAG MODAL */}
+      {fnModalOpen && (
+        <div className="fixed inset-0 z-40 flex items-center justify-center p-4" style={{ background: 'rgba(0,0,0,0.56)' }}>
+          <div className="w-full max-w-xl rounded-lg border overflow-hidden" style={{ background: 'var(--deck)', borderColor: 'var(--hairline-strong)', boxShadow: 'var(--panel-shadow)' }}>
+            <div className="h-11 flex items-center justify-between px-4 border-b" style={{ borderColor: 'var(--hairline)' }}>
+              <span className="text-[13px] font-semibold">ファイル名 ⇔ タグ 一括変換</span>
+              <button className="ds-btn px-2" onClick={() => setFnModalOpen(false)}>✕</button>
+            </div>
+            <div className="p-4 space-y-3 text-[12.5px]">
+              <div className="ds-seg">
+                <button className="ds-seg-btn" aria-selected={fnDir === 'to-file'} onClick={() => setFnDir('to-file')}>タグ → ファイル名リネーム</button>
+                <button className="ds-seg-btn" aria-selected={fnDir === 'to-tag'} onClick={() => setFnDir('to-tag')}>ファイル名 → タグ抽出</button>
+              </div>
+              <input className="ds-input ds-mono" value={fnFormat} onChange={(e) => setFnFormat(e.target.value)} />
+              <div className="rounded border p-2.5 max-h-44 overflow-y-auto ds-mono text-[11.5px] space-y-1" style={{ background: 'var(--tray-inset)', borderColor: 'var(--hairline)' }}>
+                {visibleSteRows.slice(0, 6).map((tr) => {
+                  const ext = tr.filename.split('.').pop() || 'flac';
+                  const nextName =
+                    fnFormat
+                      .replace(/%TRACK%/g, sanitizePathPart(tr.num))
+                      .replace(/%TITLE%/g, sanitizePathPart(tr.title))
+                      .replace(/%ARTIST%/g, sanitizePathPart(tr.artist)) +
+                    '.' +
+                    ext;
+                  return (
+                    <div key={tr.id} className="flex items-center justify-between gap-2">
+                      <span className="truncate" style={{ color: 'var(--ink-tertiary)' }}>{tr.filename}</span>
+                      <span>→</span>
+                      <span className="truncate" style={{ color: 'var(--laser)' }}>
+                        {fnDir === 'to-file' ? nextName : `#${tr.num} / ${tr.filename.replace(/\.[^.]+$/, '')}`}
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+            <div className="px-4 py-2.5 border-t flex justify-end gap-2" style={{ borderColor: 'var(--hairline)' }}>
+              <button className="ds-btn ds-btn-subtle" onClick={() => setFnModalOpen(false)}>キャンセル</button>
+              <button
+                className="ds-btn ds-btn-primary h-8 text-xs"
+                onClick={() => {
+                  updateCells((row) => {
+                    const tr = row as SteTrack;
+                    if (fnDir === 'to-file') {
+                      const ext = tr.filename.split('.').pop() || 'flac';
+                      tr.filename =
+                        fnFormat
+                          .replace(/%TRACK%/g, sanitizePathPart(tr.num))
+                          .replace(/%TITLE%/g, sanitizePathPart(tr.title))
+                          .replace(/%ARTIST%/g, sanitizePathPart(tr.artist)) +
+                        '.' +
+                        ext;
+                    } else {
+                      const base = tr.filename.replace(/\.[^.]+$/, '');
+                      const m = base.match(/^(\d+)\s*[-_.\s]\s*(.+)$/);
+                      if (m) {
+                        tr.num = m[1].padStart(2, '0');
+                        tr.title = m[2];
+                      }
+                    }
+                  });
+                  setFnModalOpen(false);
+                  showToast('変換結果をグリッドに反映しました（Ctrl+Sで実ファイルへ適用）', 'retry');
+                }}
+              >
+                一括反映
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* LOG MODAL */}
+      {logModalOpen && (
+        <div className="fixed inset-0 z-40 flex items-center justify-center p-4" style={{ background: 'rgba(0,0,0,0.56)' }}>
+          <div className="w-full max-w-2xl rounded-lg border overflow-hidden" style={{ background: 'var(--deck)', borderColor: 'var(--hairline-strong)', boxShadow: 'var(--panel-shadow)' }}>
+            <div className="h-11 flex items-center justify-between px-4 border-b" style={{ borderColor: 'var(--hairline)' }}>
+              <span className="text-[13px] font-semibold">AccurateRip v2 &amp; エンコード検証ログ</span>
+              <button className="ds-btn px-2" onClick={() => setLogModalOpen(false)}>✕</button>
+            </div>
+            <pre className="p-4 text-[11.5px] ds-mono overflow-auto max-h-[60vh] leading-relaxed m-0" style={{ background: 'var(--tray-inset)', color: 'var(--ink-secondary)' }}>
+              {lastLogText}
+            </pre>
+            <div className="px-4 py-2.5 border-t flex justify-end gap-2" style={{ borderColor: 'var(--hairline)' }}>
+              <button className="ds-btn ds-btn-subtle" onClick={() => { navigator.clipboard?.writeText(lastLogText); showToast('ログをコピーしました'); }}>コピー</button>
+              <button className="ds-btn ds-btn-primary h-8 text-xs" onClick={() => setLogModalOpen(false)}>閉じる</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* TOAST */}
+      {toast.visible && (
+        <div
+          className="fixed bottom-[78px] right-4 z-50 px-3.5 py-2 rounded-md border text-xs font-medium flex items-center gap-2"
+          style={{ background: 'var(--deck-elevated)', borderColor: 'var(--hairline-strong)', color: 'var(--ink-primary)', boxShadow: 'var(--panel-shadow)' }}
+        >
+          <span
+            className="w-1.5 h-1.5 rounded-full"
+            style={{
+              background:
+                toast.tone === 'accurate' ? 'var(--accurate)' : toast.tone === 'retry' ? 'var(--retry)' : toast.tone === 'fault' ? 'var(--fault)' : 'var(--laser)',
+            }}
+          />
+          <span>{toast.msg}</span>
+        </div>
+      )}
+    </div>
+  );
+}

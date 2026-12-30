@@ -1,0 +1,47 @@
+name: Build Windows Installer (NSIS & MSI)
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Download official FLAC 1.5.0 Win64 binary
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path src-tauri/resources/encoders | Out-Null
+          Invoke-WebRequest -Uri "https://github.com/xiph/flac/releases/download/1.5.0/flac-1.5.0-win.zip" -OutFile flac-win.zip
+          Expand-Archive -Path flac-win.zip -DestinationPath flac-tmp -Force
+          Copy-Item "flac-tmp/flac-1.5.0-win/Win64/flac.exe" "src-tauri/resources/encoders/flac.exe" -Force
+          Copy-Item "flac-tmp/flac-1.5.0-win/Win64/metaflac.exe" "src-tauri/resources/encoders/metaflac.exe" -Force
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Build Tauri Windows installers (NSIS & MSI)
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          args: --bundles nsis,msi
+          tagName: v__VERSION__
+          releaseName: 'DiscSheet v__VERSION__'
+          releaseBody: 'Windows 10/11 (x64) インストーラー（FLAC 1.5.0 同梱）'
+          releaseDraft: true
