@@ -29,8 +29,10 @@ jobs:
           New-Item -ItemType Directory -Force -Path src-tauri/resources/encoders | Out-Null
           Invoke-WebRequest -Uri "https://github.com/xiph/flac/releases/download/1.5.0/flac-1.5.0-win.zip" -OutFile flac-win.zip
           Expand-Archive -Path flac-win.zip -DestinationPath flac-tmp -Force
-          Copy-Item "flac-tmp/flac-1.5.0-win/Win64/flac.exe" "src-tauri/resources/encoders/flac.exe" -Force
-          Copy-Item "flac-tmp/flac-1.5.0-win/Win64/metaflac.exe" "src-tauri/resources/encoders/metaflac.exe" -Force
+          $flac = Get-ChildItem -Path flac-tmp -Recurse -Filter flac.exe | Where-Object { $_.FullName -match 'Win64' } | Select-Object -First 1
+          $metaflac = Get-ChildItem -Path flac-tmp -Recurse -Filter metaflac.exe | Where-Object { $_.FullName -match 'Win64' } | Select-Object -First 1
+          if ($flac) { Copy-Item $flac.FullName "src-tauri/resources/encoders/flac.exe" -Force }
+          if ($metaflac) { Copy-Item $metaflac.FullName "src-tauri/resources/encoders/metaflac.exe" -Force }
 
       - name: Install frontend dependencies
         run: npm ci
@@ -43,5 +45,5 @@ jobs:
           args: --bundles nsis,msi
           tagName: v__VERSION__
           releaseName: 'DiscSheet v__VERSION__'
-          releaseBody: 'Windows 10/11 (x64) インストーラー（FLAC 1.5.0 同梱）'
-          releaseDraft: true
+          releaseBody: 'Windows 10/11 (x64) インストーラー（公式 FLAC 1.5.0 同梱・NSIS / MSI）'
+          releaseDraft: false
