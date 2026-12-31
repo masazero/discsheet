@@ -26,6 +26,6 @@ Installers:
     InstallerType: nullsoft
     Scope: user
     InstallerUrl: https://github.com/masazero/discsheet/releases/download/v0.7.0/DiscSheet_0.7.0_x64-setup.exe
-    InstallerSha256: <REPLACE_WITH_RELEASE_SHA256>
+    InstallerSha256: 13F8D311410323BD33225694E8BD2387A753EBA95D0AA0FD72683F02D050C91B
 ManifestType: singleton
 ManifestVersion: 1.6.0
