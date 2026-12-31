@@ -6,12 +6,14 @@ mod offsets;
 mod tags;
 
 use models::{
-    AutoCoverResult, CdTocInfo, CoverCandidate, DriveInfo, EncoderPreset, MetadataCandidate,
+    AudioVerifyResult, AutoCoverResult, CdPreviewResult, CdTocInfo, CoverCandidate, DriveInfo,
+    EncoderPreset, ExistingFileCheckRequest, ExistingFileCheckResult, MetadataCandidate,
     ResizedImageResult, RipCompleteResult, RipRequest, SteSaveItem, SteSaveResult, SteTrack,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tauri::{AppHandle, State};
+use tauri_plugin_opener::OpenerExt;
 
 pub struct RipCancelState(pub Arc<AtomicBool>);
 
@@ -59,8 +61,15 @@ async fn search_album_covers(
     album: String,
     artist: String,
     mb_release_id: Option<String>,
+    mb_release_group_id: Option<String>,
 ) -> Result<Vec<CoverCandidate>, String> {
-    metadata::search_covers(&album, &artist, mb_release_id.as_deref()).await
+    metadata::search_covers(
+        &album,
+        &artist,
+        mb_release_id.as_deref(),
+        mb_release_group_id.as_deref(),
+    )
+    .await
 }
 
 #[tauri::command]
@@ -110,6 +119,55 @@ fn list_encoders(app: AppHandle) -> Vec<EncoderPreset> {
 }
 
 #[tauri::command]
+fn check_existing_rip_files(request: ExistingFileCheckRequest) -> Vec<ExistingFileCheckResult> {
+    encoder::check_existing_files(request)
+}
+
+#[tauri::command]
+async fn verify_audio_files(
+    app: AppHandle,
+    items: Vec<(String, String)>,
+) -> Result<Vec<AudioVerifyResult>, String> {
+    tokio::task::spawn_blocking(move || encoder::verify_audio_files(&app, items))
+        .await
+        .map_err(|e| format!("検証タスク実行失敗: {}", e))?
+}
+
+#[tauri::command]
+async fn extract_cd_preview_wav(
+    drive_letter: String,
+    track_number: u8,
+    start_lba: u32,
+    length_sectors: u32,
+    read_offset: i32,
+    max_secs: Option<u32>,
+) -> Result<CdPreviewResult, String> {
+    let secs = max_secs.unwrap_or(60);
+    tokio::task::spawn_blocking(move || {
+        encoder::extract_cd_preview_wav(
+            &drive_letter,
+            track_number,
+            start_lba,
+            length_sectors,
+            read_offset,
+            secs,
+        )
+    })
+    .await
+    .map_err(|e| format!("CD試聴読込失敗: {}", e))?
+}
+
+#[tauri::command]
+fn open_external_url(app: AppHandle, url: String) -> Result<(), String> {
+    if !url.starts_with("https://") && !url.starts_with("http://") {
+        return Err("無効なURLです".to_string());
+    }
+    app.opener()
+        .open_url(url, None::<&str>)
+        .map_err(|e| format!("ブラウザを開けません: {}", e))
+}
+
+#[tauri::command]
 async fn start_cd_rip(
     app: AppHandle,
     cancel_state: State<'_, RipCancelState>,
@@ -145,6 +203,10 @@ pub fn run() {
             scan_music_folder,
             save_ste_tracks,
             list_encoders,
+            check_existing_rip_files,
+            verify_audio_files,
+            extract_cd_preview_wav,
+            open_external_url,
             start_cd_rip,
             cancel_cd_rip,
         ])

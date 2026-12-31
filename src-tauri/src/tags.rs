@@ -88,6 +88,64 @@ pub fn scan_folder_tracks(folder_path: &str) -> Result<Vec<SteTrack>, String> {
     Ok(tracks)
 }
 
+fn detect_id3v2_version(path: &Path) -> Option<String> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(path).ok()?;
+    let mut hdr = [0u8; 5];
+    if f.read_exact(&mut hdr).is_ok() && &hdr[0..3] == b"ID3" {
+        return Some(format!("ID3v2.{}", hdr[3]));
+    }
+    None
+}
+
+pub fn detect_tag_format(path: &Path, tagged: &lofty::file::TaggedFile) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for tag in tagged.tags() {
+        let label = match tag.tag_type() {
+            TagType::VorbisComments => "Vorbis Comment".to_string(),
+            TagType::Id3v2 => detect_id3v2_version(path).unwrap_or_else(|| "ID3v2".to_string()),
+            TagType::Id3v1 => "ID3v1".to_string(),
+            TagType::Mp4Ilst => "MP4 Atom".to_string(),
+            TagType::Ape => "APEv2".to_string(),
+            TagType::RiffInfo => "RIFF INFO".to_string(),
+            TagType::AiffText => "AIFF Text".to_string(),
+            other => format!("{:?}", other),
+        };
+        if !parts.contains(&label) {
+            parts.push(label);
+        }
+    }
+    if parts.is_empty() {
+        "タグなし".to_string()
+    } else {
+        parts.join(" + ")
+    }
+}
+
+pub struct TagWriteFields<'a> {
+    pub album: &'a str,
+    pub album_artist: &'a str,
+    pub artist_sort: &'a str,
+    pub album_sort: &'a str,
+    pub year: &'a str,
+    pub genre: &'a str,
+    pub disc: &'a str,
+    pub catalog: &'a str,
+    pub num: &'a str,
+    pub title: &'a str,
+    pub artist: &'a str,
+    pub composer: &'a str,
+    pub title_sort: &'a str,
+    pub comment: &'a str,
+    pub publisher: &'a str,
+    pub bpm: &'a str,
+    pub lyricist: &'a str,
+    pub arranger: &'a str,
+    pub grouping: &'a str,
+    pub lyrics: &'a str,
+    pub id3_version: Option<&'a str>,
+}
+
 fn read_single_track(path: &Path, idx: usize) -> Result<SteTrack, String> {
     let tagged = Probe::open(path)
         .map_err(|e| e.to_string())?
@@ -116,6 +174,7 @@ fn read_single_track(path: &Path, idx: usize) -> Result<SteTrack, String> {
         .map(|b| format!(" · {} kbps", b))
         .unwrap_or_default();
     let spec = format!("{} {}{}{}", ext_upper, bits, sr_khz, kbps).trim().to_string();
+    let tag_format = detect_tag_format(path, &tagged);
 
     let tag = tagged.primary_tag().or_else(|| tagged.first_tag());
 
@@ -179,6 +238,16 @@ fn read_single_track(path: &Path, idx: usize) -> Result<SteTrack, String> {
     };
     let album_sort = get_str(ItemKey::AlbumTitleSortOrder);
     let title_sort = get_str(ItemKey::TrackTitleSortOrder);
+    let comment = get_str(ItemKey::Comment);
+    let publisher = get_str(ItemKey::Publisher);
+    let bpm = {
+        let b = get_str(ItemKey::Bpm);
+        if b.is_empty() { get_str(ItemKey::IntegerBpm) } else { b }
+    };
+    let lyricist = get_str(ItemKey::Lyricist);
+    let arranger = get_str(ItemKey::Arranger);
+    let grouping = get_str(ItemKey::ContentGroup);
+    let lyrics = get_str(ItemKey::Lyrics);
 
     let (cover_data_url, cover_info) = if let Some(pic) = tag.and_then(|t| t.pictures().first()) {
         let raw = pic.data();
@@ -200,6 +269,7 @@ fn read_single_track(path: &Path, idx: usize) -> Result<SteTrack, String> {
         folder,
         filename,
         spec,
+        tag_format,
         album,
         album_artist,
         artist_sort,
@@ -213,6 +283,13 @@ fn read_single_track(path: &Path, idx: usize) -> Result<SteTrack, String> {
         artist,
         composer,
         title_sort,
+        comment,
+        publisher,
+        bpm,
+        lyricist,
+        arranger,
+        grouping,
+        lyrics,
         duration,
         cover_data_url,
         cover_info,
@@ -221,21 +298,9 @@ fn read_single_track(path: &Path, idx: usize) -> Result<SteTrack, String> {
 
 pub fn apply_tags_to_file(
     path: &Path,
-    album: &str,
-    album_artist: &str,
-    artist_sort: &str,
-    album_sort: &str,
-    year: &str,
-    genre: &str,
-    disc: &str,
-    catalog: &str,
-    num: &str,
-    title: &str,
-    artist: &str,
-    composer: &str,
-    title_sort: &str,
+    fields: &TagWriteFields<'_>,
     cover_bytes_opt: Option<(&[u8], MimeType)>,
-) -> Result<(), String> {
+) -> Result<String, String> {
     let mut tagged = Probe::open(path)
         .map_err(|e| format!("ファイルを開けません（別アプリで使用中の可能性）: {}", e))?
         .read()
@@ -253,26 +318,33 @@ pub fn apply_tags_to_file(
     }
     .ok_or_else(|| "タグ領域を作成できませんでした".to_string())?;
 
-    set_or_remove(tag, ItemKey::TrackTitle, title);
-    set_or_remove(tag, ItemKey::TrackArtist, artist);
-    set_or_remove(tag, ItemKey::AlbumTitle, album);
-    set_or_remove(tag, ItemKey::AlbumArtist, album_artist);
-    set_or_remove(tag, ItemKey::Composer, composer);
-    set_or_remove(tag, ItemKey::Genre, genre);
-    set_or_remove(tag, ItemKey::CatalogNumber, catalog);
-    set_or_remove(tag, ItemKey::AlbumArtistSortOrder, artist_sort);
-    set_or_remove(tag, ItemKey::TrackArtistSortOrder, artist_sort);
-    set_or_remove(tag, ItemKey::AlbumTitleSortOrder, album_sort);
-    set_or_remove(tag, ItemKey::TrackTitleSortOrder, title_sort);
+    set_or_remove(tag, ItemKey::TrackTitle, fields.title);
+    set_or_remove(tag, ItemKey::TrackArtist, fields.artist);
+    set_or_remove(tag, ItemKey::AlbumTitle, fields.album);
+    set_or_remove(tag, ItemKey::AlbumArtist, fields.album_artist);
+    set_or_remove(tag, ItemKey::Composer, fields.composer);
+    set_or_remove(tag, ItemKey::Genre, fields.genre);
+    set_or_remove(tag, ItemKey::CatalogNumber, fields.catalog);
+    set_or_remove(tag, ItemKey::AlbumArtistSortOrder, fields.artist_sort);
+    set_or_remove(tag, ItemKey::TrackArtistSortOrder, fields.artist_sort);
+    set_or_remove(tag, ItemKey::AlbumTitleSortOrder, fields.album_sort);
+    set_or_remove(tag, ItemKey::TrackTitleSortOrder, fields.title_sort);
+    set_or_remove(tag, ItemKey::Comment, fields.comment);
+    set_or_remove(tag, ItemKey::Publisher, fields.publisher);
+    set_or_remove(tag, ItemKey::Bpm, fields.bpm);
+    set_or_remove(tag, ItemKey::Lyricist, fields.lyricist);
+    set_or_remove(tag, ItemKey::Arranger, fields.arranger);
+    set_or_remove(tag, ItemKey::ContentGroup, fields.grouping);
+    set_or_remove(tag, ItemKey::Lyrics, fields.lyrics);
 
-    if let Ok(n) = num.trim().parse::<u32>() {
+    if let Ok(n) = fields.num.trim().parse::<u32>() {
         tag.set_track(n);
     }
-    if let Ok(y) = year.trim().parse::<u32>() {
+    if let Ok(y) = fields.year.trim().parse::<u32>() {
         tag.set_year(y);
     }
 
-    let disc_parts: Vec<&str> = disc.split('/').collect();
+    let disc_parts: Vec<&str> = fields.disc.split('/').collect();
     if let Some(d) = disc_parts.first().and_then(|s| s.trim().parse::<u32>().ok()) {
         tag.set_disk(d);
     }
@@ -299,10 +371,34 @@ pub fn apply_tags_to_file(
         }
     }
 
-    tag.save_to_path(path, WriteOptions::default())
+    let mut write_opts = WriteOptions::default();
+    if primary_type == TagType::Id3v2 {
+        match fields.id3_version {
+            Some("id3v23") => {
+                write_opts = write_opts.use_id3v23(true);
+            }
+            Some("id3v24") => {
+                write_opts = write_opts.use_id3v23(false);
+            }
+            _ => {
+                // Keep existing ID3v2.3 if file was already ID3v2.3
+                if detect_id3v2_version(path).as_deref() == Some("ID3v2.3") {
+                    write_opts = write_opts.use_id3v23(true);
+                }
+            }
+        }
+    }
+
+    tag.save_to_path(path, write_opts)
         .map_err(|e| format!("ファイルへの書き込みに失敗（再生中・読取専用の可能性）: {}", e))?;
 
-    Ok(())
+    let refreshed_format = Probe::open(path)
+        .ok()
+        .and_then(|p| p.read().ok())
+        .map(|tf| detect_tag_format(path, &tf))
+        .unwrap_or_else(|| "保存済".to_string());
+
+    Ok(refreshed_format)
 }
 
 fn set_or_remove(tag: &mut Tag, key: ItemKey, value: &str) {
@@ -339,32 +435,41 @@ pub fn save_ste_batch(items: Vec<SteSaveItem>, cover_max_dim: u32) -> Vec<SteSav
                 .as_ref()
                 .map(|(b, m)| (b.as_slice(), m.clone()));
 
-            let write_res = apply_tags_to_file(
-                &orig_path,
-                &item.album,
-                &item.album_artist,
-                &item.artist_sort,
-                &item.album_sort,
-                &item.year,
-                &item.genre,
-                &item.disc,
-                &item.catalog,
-                &item.num,
-                &item.title,
-                &item.artist,
-                &item.composer,
-                &item.title_sort,
-                cov_ref,
-            );
+            let fields = TagWriteFields {
+                album: &item.album,
+                album_artist: &item.album_artist,
+                artist_sort: &item.artist_sort,
+                album_sort: &item.album_sort,
+                year: &item.year,
+                genre: &item.genre,
+                disc: &item.disc,
+                catalog: &item.catalog,
+                num: &item.num,
+                title: &item.title,
+                artist: &item.artist,
+                composer: &item.composer,
+                title_sort: &item.title_sort,
+                comment: &item.comment,
+                publisher: &item.publisher,
+                bpm: &item.bpm,
+                lyricist: &item.lyricist,
+                arranger: &item.arranger,
+                grouping: &item.grouping,
+                lyrics: &item.lyrics,
+                id3_version: item.id3_version.as_deref(),
+            };
+
+            let write_res = apply_tags_to_file(&orig_path, &fields, cov_ref);
 
             match write_res {
                 Err(err) => SteSaveResult {
                     id: item.id,
                     ok: false,
                     new_path: item.original_path,
+                    tag_format: None,
                     error: Some(err),
                 },
-                Ok(()) => {
+                Ok(fmt) => {
                     let mut final_path = orig_path.clone();
                     let cur_name = orig_path.file_name().and_then(|s| s.to_str()).unwrap_or("");
                     let clean_new = item.new_filename.trim();
@@ -375,6 +480,7 @@ pub fn save_ste_batch(items: Vec<SteSaveItem>, cover_max_dim: u32) -> Vec<SteSav
                                 id: item.id,
                                 ok: false,
                                 new_path: item.original_path,
+                                tag_format: Some(fmt),
                                 error: Some(format!("タグは書込済ですがリネーム失敗: {}", e)),
                             };
                         }
@@ -384,6 +490,7 @@ pub fn save_ste_batch(items: Vec<SteSaveItem>, cover_max_dim: u32) -> Vec<SteSav
                         id: item.id,
                         ok: true,
                         new_path: final_path.to_string_lossy().to_string(),
+                        tag_format: Some(fmt),
                         error: None,
                     }
                 }

@@ -4,7 +4,7 @@ use reqwest::Client;
 use serde_json::Value;
 use std::time::Duration;
 
-const USER_AGENT: &str = "DiscSheet/0.1.3 (https://github.com/masazero/discsheet)";
+const USER_AGENT: &str = "DiscSheet/0.2.0 (https://github.com/masazero/discsheet)";
 
 fn http_client_timeout(secs: u64) -> Result<Client, String> {
     Client::builder()
@@ -512,26 +512,183 @@ async fn search_musicbrainz_query(query: &str) -> Result<Vec<MetadataCandidate>,
     Ok(out)
 }
 
-/// Search high-resolution album cover candidates from iTunes JP + Cover Art Archive.
-pub async fn search_covers(album: &str, artist: &str, mb_release_id: Option<&str>) -> Result<Vec<CoverCandidate>, String> {
-    let client = http_client()?;
-    let mut out = Vec::new();
+fn normalize_for_match(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        let mapped = match c {
+            '\u{FF01}'..='\u{FF5E}' => char::from_u32(c as u32 - 0xFEE0).unwrap_or(c),
+            '\u{3000}' => ' ',
+            _ => c,
+        };
+        let lower = mapped.to_lowercase().to_string();
+        for lc in lower.chars() {
+            if lc.is_alphanumeric() || ('\u{3040}'..='\u{9FFF}').contains(&lc) {
+                out.push(lc);
+            }
+        }
+    }
+    out
+}
 
-    if let Some(rel_id) = mb_release_id {
-        if !rel_id.is_empty() {
-            let url = format!("https://coverartarchive.org/release/{}/front-1200", rel_id);
-            if let Ok(r) = client.get(&url).send().await {
-                if r.status().is_success() {
-                    if let Ok(bytes) = r.bytes().await {
-                        if let Ok(res) = crate::tags::resize_image_bytes(&bytes, 1000) {
-                            out.push(CoverCandidate {
-                                source: "Cover Art Archive".to_string(),
-                                label: "MusicBrainz 公式盤".to_string(),
-                                url,
-                                width: res.width,
-                                height: res.height,
-                                data_url: Some(res.data_url),
-                            });
+fn score_cover_match(target_album: &str, target_artist: &str, cand_album: &str, cand_artist: &str) -> u32 {
+    let ta = normalize_for_match(target_album);
+    let tr = normalize_for_match(target_artist);
+    let ca = normalize_for_match(cand_album);
+    let cr = normalize_for_match(cand_artist);
+
+    if ta.is_empty() || ca.is_empty() {
+        return 0;
+    }
+
+    let mut score = 0u32;
+    if ta == ca {
+        score += 65;
+    } else if ca.contains(&ta) || ta.contains(&ca) {
+        let min_len = ta.chars().count().min(ca.chars().count());
+        let max_len = ta.chars().count().max(ca.chars().count()).max(1);
+        if min_len >= 3 && (min_len * 100 / max_len) >= 35 {
+            score += 45;
+        } else if min_len >= 4 {
+            score += 25;
+        }
+    } else {
+        // Check shared word/character bigram overlap
+        let ta_chars: Vec<char> = ta.chars().collect();
+        let ca_chars: Vec<char> = ca.chars().collect();
+        if ta_chars.len() >= 3 && ca_chars.len() >= 3 {
+            let mut hits = 0usize;
+            for w in ta_chars.windows(2) {
+                if ca_chars.windows(2).any(|cw| cw == w) {
+                    hits += 1;
+                }
+            }
+            let ratio = hits * 100 / (ta_chars.len() - 1).max(1);
+            if ratio >= 60 {
+                score += 35;
+            } else if ratio >= 40 {
+                score += 20;
+            }
+        }
+    }
+
+    // Artist match bonus
+    if !tr.is_empty() && !cr.is_empty() && tr != "variousartists" && tr != "various" {
+        if tr == cr {
+            score += 35;
+        } else if cr.contains(&tr) || tr.contains(&cr) {
+            score += 25;
+        }
+    } else if score >= 45 {
+        // Various Artists or no artist specified: rely on strong album match
+        score += 10;
+    }
+
+    score
+}
+
+/// Search high-resolution album cover candidates from Cover Art Archive + iTunes JP/US + Deezer.
+pub async fn search_covers(
+    album: &str,
+    artist: &str,
+    mb_release_id: Option<&str>,
+    mb_release_group_id: Option<&str>,
+) -> Result<Vec<CoverCandidate>, String> {
+    let client = http_client()?;
+    let mut raw_entries: Vec<(u32, String, String, String, u32, u32)> = Vec::new();
+    let mut seen_urls: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    // 1. Cover Art Archive (Release & Release Group)
+    if let Some(rel_id) = mb_release_id.filter(|s| s.len() >= 32) {
+        let url = format!("https://coverartarchive.org/release/{}/front-1200", rel_id);
+        seen_urls.insert(url.clone());
+        raw_entries.push((120, "Cover Art Archive".into(), "MusicBrainz 公式盤".into(), url, 1200, 1200));
+    }
+    if let Some(rg_id) = mb_release_group_id.filter(|s| s.len() >= 32) {
+        let url = format!("https://coverartarchive.org/release-group/{}/front-1200", rg_id);
+        if seen_urls.insert(url.clone()) {
+            raw_entries.push((115, "Cover Art Archive".into(), "MusicBrainz 関連盤".into(), url, 1200, 1200));
+        }
+    }
+
+    let clean_album = normalize_search_term(album);
+    let clean_artist = normalize_search_term(artist);
+    let term = format!("{} {}", clean_artist, clean_album).trim().to_string();
+
+    if !term.is_empty() {
+        let itunes_jp_fut = client
+            .get("https://itunes.apple.com/search")
+            .query(&[
+                ("term", term.as_str()),
+                ("country", "jp"),
+                ("entity", "album"),
+                ("limit", "8"),
+            ])
+            .send();
+
+        let itunes_us_fut = client
+            .get("https://itunes.apple.com/search")
+            .query(&[
+                ("term", term.as_str()),
+                ("country", "us"),
+                ("entity", "album"),
+                ("limit", "5"),
+            ])
+            .send();
+
+        let deezer_fut = client
+            .get("https://api.deezer.com/search/album")
+            .query(&[("q", term.as_str()), ("limit", "6")])
+            .send();
+
+        let (jp_res, us_res, dz_res) = tokio::join!(itunes_jp_fut, itunes_us_fut, deezer_fut);
+
+        for (res, src) in [(jp_res, "iTunes JP"), (us_res, "iTunes US")] {
+            if let Ok(resp) = res {
+                if let Ok(json) = resp.json::<Value>().await {
+                    if let Some(arr) = json["results"].as_array() {
+                        for item in arr {
+                            if let Some(u100) = item["artworkUrl100"].as_str() {
+                                let hi_url = u100.replace("100x100bb", "1200x1200bb");
+                                if !seen_urls.insert(hi_url.clone()) {
+                                    continue;
+                                }
+                                let c_album = item["collectionName"].as_str().unwrap_or("");
+                                let c_artist = item["artistName"].as_str().unwrap_or("");
+                                let sc = score_cover_match(&clean_album, &clean_artist, c_album, c_artist);
+                                let label = if c_artist.is_empty() {
+                                    c_album.to_string()
+                                } else {
+                                    format!("{} — {}", c_album, c_artist)
+                                };
+                                raw_entries.push((sc, src.into(), label, hi_url, 1200, 1200));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Ok(resp) = dz_res {
+            if let Ok(json) = resp.json::<Value>().await {
+                if let Some(arr) = json["data"].as_array() {
+                    for item in arr {
+                        let url_opt = item["cover_xl"]
+                            .as_str()
+                            .or_else(|| item["cover_big"].as_str())
+                            .filter(|u| !u.is_empty());
+                        if let Some(hi_url) = url_opt {
+                            if !seen_urls.insert(hi_url.to_string()) {
+                                continue;
+                            }
+                            let c_album = item["title"].as_str().unwrap_or("");
+                            let c_artist = item["artist"]["name"].as_str().unwrap_or("");
+                            let sc = score_cover_match(&clean_album, &clean_artist, c_album, c_artist);
+                            let label = if c_artist.is_empty() {
+                                c_album.to_string()
+                            } else {
+                                format!("{} — {}", c_album, c_artist)
+                            };
+                            raw_entries.push((sc, "Deezer".into(), label, hi_url.to_string(), 1000, 1000));
                         }
                     }
                 }
@@ -539,47 +696,35 @@ pub async fn search_covers(album: &str, artist: &str, mb_release_id: Option<&str
         }
     }
 
-    let term = format!("{} {}", artist, album).trim().to_string();
-    if !term.is_empty() {
-        if let Ok(resp) = client
-            .get("https://itunes.apple.com/search")
-            .query(&[
-                ("term", term.as_str()),
-                ("country", "jp"),
-                ("entity", "album"),
-                ("limit", "6"),
-            ])
-            .send()
-            .await
-        {
-            if let Ok(json) = resp.json::<Value>().await {
-                if let Some(arr) = json["results"].as_array() {
-                    for item in arr.iter().take(5) {
-                        if let Some(u100) = item["artworkUrl100"].as_str() {
-                            let hi_url = u100.replace("100x100bb", "1200x1200bb");
-                            let title = item["collectionName"].as_str().unwrap_or(album).to_string();
-                            let data_url = match client.get(&hi_url).send().await {
-                                Ok(ir) if ir.status().is_success() => {
-                                    ir.bytes().await.ok().and_then(|b| {
-                                        crate::tags::resize_image_bytes(&b, 600).ok().map(|r| r.data_url)
-                                    })
-                                }
-                                _ => None,
-                            };
-                            if data_url.is_some() {
-                                out.push(CoverCandidate {
-                                    source: "iTunes JP".to_string(),
-                                    label: title,
-                                    url: hi_url,
-                                    width: 1200,
-                                    height: 1200,
-                                    data_url,
-                                });
-                            }
-                        }
-                    }
-                }
+    raw_entries.sort_by(|a, b| b.0.cmp(&a.0));
+    raw_entries.truncate(12);
+
+    // Download thumbnails concurrently (up to 12)
+    let mut handles = Vec::new();
+    for (_sc, source, label, url, w, h) in raw_entries {
+        let cl = client.clone();
+        handles.push(tokio::spawn(async move {
+            let resp = cl.get(&url).send().await.ok()?;
+            if !resp.status().is_success() {
+                return None;
             }
+            let bytes = resp.bytes().await.ok()?;
+            let res = crate::tags::resize_image_bytes(&bytes, 420).ok()?;
+            Some(CoverCandidate {
+                source,
+                label,
+                url,
+                width: res.original_width.max(w.min(res.original_width.max(1))),
+                height: res.original_height.max(h.min(res.original_height.max(1))),
+                data_url: Some(res.data_url),
+            })
+        }));
+    }
+
+    let mut out = Vec::new();
+    for h in handles {
+        if let Ok(Some(cand)) = h.await {
+            out.push(cand);
         }
     }
 
@@ -632,6 +777,8 @@ async fn try_download_cover(
 async fn try_itunes_cover(
     client: &Client,
     term: &str,
+    target_album: &str,
+    target_artist: &str,
     country: &str,
     max_dim: u32,
 ) -> Option<AutoCoverResult> {
@@ -644,7 +791,7 @@ async fn try_itunes_cover(
             ("term", term),
             ("country", country),
             ("entity", "album"),
-            ("limit", "5"),
+            ("limit", "6"),
         ])
         .send()
         .await
@@ -655,23 +802,87 @@ async fn try_itunes_cover(
     let json: Value = resp.json().await.ok()?;
     let results = json["results"].as_array()?;
     let label = if country == "jp" { "iTunes JP" } else { "iTunes US" };
-    for item in results.iter().take(3) {
-        if let Some(u100) = item["artworkUrl100"].as_str() {
-            let hi = u100.replace("100x100bb", "1200x1200bb");
-            if let Some(res) = try_download_cover(client, &hi, max_dim, label).await {
-                return Some(res);
+
+    // Rank candidates by strict album + artist match score to avoid wrong covers
+    let mut ranked: Vec<(u32, &str)> = results
+        .iter()
+        .filter_map(|item| {
+            let u100 = item["artworkUrl100"].as_str()?;
+            let c_album = item["collectionName"].as_str().unwrap_or("");
+            let c_artist = item["artistName"].as_str().unwrap_or("");
+            let sc = score_cover_match(target_album, target_artist, c_album, c_artist);
+            if sc >= 55 {
+                Some((sc, u100))
+            } else {
+                None
             }
-            let med = u100.replace("100x100bb", "600x600bb");
-            if let Some(res) = try_download_cover(client, &med, max_dim, label).await {
-                return Some(res);
-            }
+        })
+        .collect();
+    ranked.sort_by(|a, b| b.0.cmp(&a.0));
+
+    for (_sc, u100) in ranked.into_iter().take(2) {
+        let hi = u100.replace("100x100bb", "1200x1200bb");
+        if let Some(res) = try_download_cover(client, &hi, max_dim, label).await {
+            return Some(res);
+        }
+        let med = u100.replace("100x100bb", "600x600bb");
+        if let Some(res) = try_download_cover(client, &med, max_dim, label).await {
+            return Some(res);
         }
     }
     None
 }
 
-/// 4-stage automatic album cover fetcher:
-/// 1) Direct candidate URL -> 2) Cover Art Archive Release -> 3) Cover Art Archive Release Group -> 4) iTunes JP / US Search API
+async fn try_deezer_cover(
+    client: &Client,
+    term: &str,
+    target_album: &str,
+    target_artist: &str,
+    max_dim: u32,
+) -> Option<AutoCoverResult> {
+    if term.trim().is_empty() {
+        return None;
+    }
+    let resp = client
+        .get("https://api.deezer.com/search/album")
+        .query(&[("q", term), ("limit", "5")])
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let json: Value = resp.json().await.ok()?;
+    let results = json["data"].as_array()?;
+    let mut ranked: Vec<(u32, &str)> = results
+        .iter()
+        .filter_map(|item| {
+            let url = item["cover_xl"]
+                .as_str()
+                .or_else(|| item["cover_big"].as_str())
+                .filter(|u| !u.is_empty())?;
+            let c_album = item["title"].as_str().unwrap_or("");
+            let c_artist = item["artist"]["name"].as_str().unwrap_or("");
+            let sc = score_cover_match(target_album, target_artist, c_album, c_artist);
+            if sc >= 55 {
+                Some((sc, url))
+            } else {
+                None
+            }
+        })
+        .collect();
+    ranked.sort_by(|a, b| b.0.cmp(&a.0));
+
+    for (_sc, url) in ranked.into_iter().take(2) {
+        if let Some(res) = try_download_cover(client, url, max_dim, "Deezer").await {
+            return Some(res);
+        }
+    }
+    None
+}
+
+/// 5-stage automatic album cover fetcher with strict match verification:
+/// 1) Direct candidate URL -> 2) CAA Release -> 3) CAA Release Group -> 4) iTunes JP/US (strict score) -> 5) Deezer (strict score)
 pub async fn auto_fetch_cover(
     cover_url: Option<&str>,
     mb_release_id: Option<&str>,
@@ -682,7 +893,7 @@ pub async fn auto_fetch_cover(
 ) -> Result<Option<AutoCoverResult>, String> {
     let client = http_client()?;
 
-    // Stage 1: Direct URL (e.g. iTunes search result or CAA front-1200)
+    // Stage 1: Direct URL (e.g. exact MusicBrainz release CAA front-1200 or selected iTunes release)
     if let Some(url) = cover_url.filter(|u| !u.trim().is_empty()) {
         let label = if url.contains("mzstatic") || url.contains("itunes") {
             "iTunes JP"
@@ -694,7 +905,7 @@ pub async fn auto_fetch_cover(
         }
     }
 
-    // Stage 2: Cover Art Archive (Release /front fallback when /front-1200 is absent)
+    // Stage 2: Cover Art Archive (Release /front fallback)
     if let Some(rel_id) = mb_release_id.filter(|s| s.len() >= 32) {
         let front_url = format!("https://coverartarchive.org/release/{}/front", rel_id);
         if let Some(res) = try_download_cover(&client, &front_url, max_dim, "Cover Art Archive").await {
@@ -702,7 +913,7 @@ pub async fn auto_fetch_cover(
         }
     }
 
-    // Stage 3: Cover Art Archive (Release Group — covers other pressings of the same album!)
+    // Stage 3: Cover Art Archive (Release Group)
     if let Some(rg_id) = mb_release_group_id.filter(|s| s.len() >= 32) {
         let rg_1200 = format!("https://coverartarchive.org/release-group/{}/front-1200", rg_id);
         if let Some(res) = try_download_cover(&client, &rg_1200, max_dim, "Cover Art Archive").await {
@@ -714,23 +925,19 @@ pub async fn auto_fetch_cover(
         }
     }
 
-    // Stage 4: iTunes Search API (JP first, then US; both "artist album" and album-only)
+    // Stage 4 & 5: iTunes JP / US & Deezer with strict relevance check
     let clean_album = normalize_search_term(album);
     let clean_artist = normalize_search_term(artist);
     let combined = format!("{} {}", clean_artist, clean_album).trim().to_string();
 
     if !combined.is_empty() {
-        if let Some(res) = try_itunes_cover(&client, &combined, "jp", max_dim).await {
+        if let Some(res) = try_itunes_cover(&client, &combined, &clean_album, &clean_artist, "jp", max_dim).await {
             return Ok(Some(res));
         }
-    }
-    if !clean_album.is_empty() && clean_album != combined {
-        if let Some(res) = try_itunes_cover(&client, &clean_album, "jp", max_dim).await {
+        if let Some(res) = try_deezer_cover(&client, &combined, &clean_album, &clean_artist, max_dim).await {
             return Ok(Some(res));
         }
-    }
-    if !combined.is_empty() {
-        if let Some(res) = try_itunes_cover(&client, &combined, "us", max_dim).await {
+        if let Some(res) = try_itunes_cover(&client, &combined, &clean_album, &clean_artist, "us", max_dim).await {
             return Ok(Some(res));
         }
     }

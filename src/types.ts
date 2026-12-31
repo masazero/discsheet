@@ -102,6 +102,7 @@ export interface SteTrack {
   folder: string;
   filename: string;
   spec: string;
+  tagFormat: string;
   album: string;
   albumArtist: string;
   artistSort: string;
@@ -115,6 +116,13 @@ export interface SteTrack {
   artist: string;
   composer: string;
   titleSort: string;
+  comment: string;
+  publisher: string;
+  bpm: string;
+  lyricist: string;
+  arranger: string;
+  grouping: string;
+  lyrics: string;
   duration: string;
   coverDataUrl: string | null;
   coverInfo: string | null;
@@ -122,6 +130,8 @@ export interface SteTrack {
   justSaved?: boolean;
   lockedError?: string;
   coverChanged?: boolean;
+  verifyStatus?: 'ok' | 'fail' | 'unsupported';
+  verifyDetail?: string;
 }
 
 export interface CdTrackRow {
@@ -134,13 +144,24 @@ export interface CdTrackRow {
   artist: string;
   composer: string;
   titleSort: string;
+  comment: string;
+  publisher: string;
+  bpm: string;
+  lyricist: string;
+  arranger: string;
+  grouping: string;
+  lyrics: string;
   duration: string;
   checked: boolean;
-  status: 'ready' | 'reading' | 'retry' | 'encoding' | 'done' | 'error';
+  status: 'ready' | 'existing' | 'reading' | 'retry' | 'encoding' | 'done' | 'skipped' | 'error';
   progress: number;
   speed: string;
   ratio: string;
+  arStatus: '' | 'accurate' | 'unregistered' | 'mismatch' | 'disabled';
   arText: string;
+  verifyStatus: '' | 'ok' | 'fail' | 'na';
+  verifyText: string;
+  outputPath?: string;
   error?: string;
 }
 
@@ -154,15 +175,20 @@ export interface AlbumMeta {
   disc: string;
   catalog: string;
   releaseId?: string;
+  releaseGroupId?: string;
 }
 
 export interface RipProgressEvent {
   trackNumber: number;
-  status: 'reading' | 'retry' | 'encoding' | 'done' | 'error';
+  status: 'reading' | 'retry' | 'encoding' | 'done' | 'skipped' | 'error';
   progress: number;
   speed: string;
   ratio: string;
+  arStatus: '' | 'accurate' | 'unregistered' | 'mismatch' | 'disabled';
   arText: string;
+  verifyStatus: '' | 'ok' | 'fail' | 'na';
+  verifyText: string;
+  outputPath?: string | null;
   error?: string | null;
 }
 
@@ -171,7 +197,44 @@ export interface RipCompleteResult {
   logText: string;
   cuePath: string | null;
   completedTracks: number;
+  skippedTracks: number;
   ejected: boolean;
+}
+
+export interface ExistingFileCheckTrack {
+  trackNumber: number;
+  num: string;
+  title: string;
+  artist: string;
+}
+
+export interface ExistingFileCheckRequest {
+  outputBaseDir: string;
+  pathPattern: string;
+  extension: string;
+  album: string;
+  albumArtist: string;
+  year: string;
+  tracks: ExistingFileCheckTrack[];
+}
+
+export interface ExistingFileCheckResult {
+  trackNumber: number;
+  exists: boolean;
+  filePath: string;
+}
+
+export interface AudioVerifyResult {
+  id: string;
+  filePath: string;
+  status: 'ok' | 'fail' | 'unsupported';
+  detail: string;
+}
+
+export interface CdPreviewResult {
+  wavPath: string;
+  durationSec: number;
+  isPartial: boolean;
 }
 
 export interface SteSaveItem {
@@ -191,6 +254,14 @@ export interface SteSaveItem {
   artist: string;
   composer: string;
   titleSort: string;
+  comment: string;
+  publisher: string;
+  bpm: string;
+  lyricist: string;
+  arranger: string;
+  grouping: string;
+  lyrics: string;
+  id3Version?: string;
   coverDataUrl: string | null;
   coverChanged: boolean;
 }
@@ -199,5 +270,6 @@ export interface SteSaveResult {
   id: string;
   ok: boolean;
   newPath: string;
+  tagFormat: string | null;
   error: string | null;
 }

@@ -89,6 +89,7 @@ pub struct SteTrack {
     pub folder: String,
     pub filename: String,
     pub spec: String,
+    pub tag_format: String,
     pub album: String,
     pub album_artist: String,
     pub artist_sort: String,
@@ -102,6 +103,13 @@ pub struct SteTrack {
     pub artist: String,
     pub composer: String,
     pub title_sort: String,
+    pub comment: String,
+    pub publisher: String,
+    pub bpm: String,
+    pub lyricist: String,
+    pub arranger: String,
+    pub grouping: String,
+    pub lyrics: String,
     pub duration: String,
     pub cover_data_url: Option<String>,
     pub cover_info: Option<String>,
@@ -126,6 +134,22 @@ pub struct SteSaveItem {
     pub artist: String,
     pub composer: String,
     pub title_sort: String,
+    #[serde(default)]
+    pub comment: String,
+    #[serde(default)]
+    pub publisher: String,
+    #[serde(default)]
+    pub bpm: String,
+    #[serde(default)]
+    pub lyricist: String,
+    #[serde(default)]
+    pub arranger: String,
+    #[serde(default)]
+    pub grouping: String,
+    #[serde(default)]
+    pub lyrics: String,
+    #[serde(default)]
+    pub id3_version: Option<String>, // "keep" | "id3v23" | "id3v24"
     pub cover_data_url: Option<String>,
     pub cover_changed: bool,
 }
@@ -136,6 +160,7 @@ pub struct SteSaveResult {
     pub id: String,
     pub ok: bool,
     pub new_path: String,
+    pub tag_format: Option<String>,
     pub error: Option<String>,
 }
 
@@ -168,6 +193,20 @@ pub struct RipTrackInput {
     pub artist: String,
     pub composer: String,
     pub title_sort: String,
+    #[serde(default)]
+    pub comment: String,
+    #[serde(default)]
+    pub publisher: String,
+    #[serde(default)]
+    pub bpm: String,
+    #[serde(default)]
+    pub lyricist: String,
+    #[serde(default)]
+    pub arranger: String,
+    #[serde(default)]
+    pub grouping: String,
+    #[serde(default)]
+    pub lyrics: String,
     pub duration: String,
 }
 
@@ -190,6 +229,8 @@ pub struct RipRequest {
     pub auto_eject: bool,
     pub save_folder_jpg: bool,
     pub cover_max_dim: u32,
+    #[serde(default = "default_existing_policy")]
+    pub existing_policy: String, // "skip" | "overwrite"
     pub album: String,
     pub album_artist: String,
     pub artist_sort: String,
@@ -202,15 +243,23 @@ pub struct RipRequest {
     pub tracks: Vec<RipTrackInput>,
 }
 
+fn default_existing_policy() -> String {
+    "skip".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RipProgressEvent {
     pub track_number: u8,
-    pub status: String, // "reading" | "retry" | "encoding" | "done" | "error"
+    pub status: String, // "reading" | "retry" | "encoding" | "done" | "skipped" | "error"
     pub progress: u8,
     pub speed: String,
     pub ratio: String,
+    pub ar_status: String,     // "" | "accurate" | "unregistered" | "mismatch" | "disabled"
     pub ar_text: String,
+    pub verify_status: String, // "" | "ok" | "fail" | "na"
+    pub verify_text: String,
+    pub output_path: Option<String>,
     pub error: Option<String>,
 }
 
@@ -221,7 +270,54 @@ pub struct RipCompleteResult {
     pub log_text: String,
     pub cue_path: Option<String>,
     pub completed_tracks: usize,
+    pub skipped_tracks: usize,
     pub ejected: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExistingFileCheckTrack {
+    pub track_number: u8,
+    pub num: String,
+    pub title: String,
+    pub artist: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExistingFileCheckRequest {
+    pub output_base_dir: String,
+    pub path_pattern: String,
+    pub extension: String,
+    pub album: String,
+    pub album_artist: String,
+    pub year: String,
+    pub tracks: Vec<ExistingFileCheckTrack>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExistingFileCheckResult {
+    pub track_number: u8,
+    pub exists: bool,
+    pub file_path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioVerifyResult {
+    pub id: String,
+    pub file_path: String,
+    pub status: String, // "ok" | "fail" | "unsupported"
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CdPreviewResult {
+    pub wav_path: String,
+    pub duration_sec: u32,
+    pub is_partial: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

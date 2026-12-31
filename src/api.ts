@@ -3,11 +3,15 @@ import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { open } from '@tauri-apps/plugin-dialog';
 import { openPath } from '@tauri-apps/plugin-opener';
 import type {
+  AudioVerifyResult,
   AutoCoverResult,
+  CdPreviewResult,
   CdTocInfo,
   CoverCandidate,
   DriveInfo,
   EncoderPreset,
+  ExistingFileCheckRequest,
+  ExistingFileCheckResult,
   MetadataCandidate,
   ResizedImageResult,
   RipCompleteResult,
@@ -32,6 +36,14 @@ export async function getEncodersDir(): Promise<string> {
 export async function openFolderInExplorer(path: string): Promise<void> {
   if (!isTauri()) return;
   await openPath(path);
+}
+
+export async function openExternalUrl(url: string): Promise<void> {
+  if (!isTauri()) {
+    window.open(url, '_blank', 'noopener,noreferrer');
+    return;
+  }
+  await invoke('open_external_url', { url });
 }
 
 export async function pickFolderDialog(title: string): Promise<string | null> {
@@ -65,9 +77,15 @@ export async function searchCdMetadata(query: string): Promise<MetadataCandidate
 export async function searchAlbumCovers(
   album: string,
   artist: string,
-  mbReleaseId: string | null
+  mbReleaseId: string | null,
+  mbReleaseGroupId?: string | null
 ): Promise<CoverCandidate[]> {
-  return invoke<CoverCandidate[]>('search_album_covers', { album, artist, mbReleaseId });
+  return invoke<CoverCandidate[]>('search_album_covers', {
+    album,
+    artist,
+    mbReleaseId,
+    mbReleaseGroupId: mbReleaseGroupId ?? null,
+  });
 }
 
 export async function autoFetchCover(params: {
@@ -95,6 +113,31 @@ export async function scanMusicFolder(folderPath: string): Promise<SteTrack[]> {
 
 export async function saveSteTracks(items: SteSaveItem[], coverMaxDim: number): Promise<SteSaveResult[]> {
   return invoke<SteSaveResult[]>('save_ste_tracks', { items, coverMaxDim });
+}
+
+export async function checkExistingRipFiles(
+  request: ExistingFileCheckRequest
+): Promise<ExistingFileCheckResult[]> {
+  if (!isTauri()) return [];
+  return invoke<ExistingFileCheckResult[]>('check_existing_rip_files', { request });
+}
+
+export async function verifyAudioFiles(
+  items: [string, string][]
+): Promise<AudioVerifyResult[]> {
+  if (!isTauri()) return [];
+  return invoke<AudioVerifyResult[]>('verify_audio_files', { items });
+}
+
+export async function extractCdPreviewWav(params: {
+  driveLetter: string;
+  trackNumber: number;
+  startLba: number;
+  lengthSectors: number;
+  readOffset: number;
+  maxSecs?: number;
+}): Promise<CdPreviewResult> {
+  return invoke<CdPreviewResult>('extract_cd_preview_wav', params);
 }
 
 export async function listEncoders(): Promise<EncoderPreset[]> {
