@@ -406,7 +406,7 @@ pub async fn run_rip_job(
 
     let start_all = Instant::now();
     let mut log_lines = vec![
-        format!("DiscSheet 0.2.0 (Windows) — AccurateRip v2 & {} Verify Log", preset.short_name),
+        format!("DiscSheet 0.3.0 (Windows) — AccurateRip v2 & {} Verify Log", preset.short_name),
         format!("Date:      {}", Local::now().format("%Y-%m-%d %H:%M:%S")),
         format!("Drive:     {} ({}) | Read Offset: {:+} samples", req.drive_letter, req.drive_label, req.read_offset),
         format!("Album:     {} — {} ({})", req.album_artist, req.album, req.year),
@@ -667,7 +667,7 @@ pub async fn run_rip_job(
             arranger: &track.arranger,
             grouping: &track.grouping,
             lyrics: &track.lyrics,
-            id3_version: None,
+            id3_version: req.id3_version.as_deref().or(Some("id3v23")),
         };
         let _ = apply_tags_to_file(&out_path, &tag_fields, cov_ref);
 
@@ -732,7 +732,7 @@ pub async fn run_rip_job(
         cue.push_str(&format!("REM GENRE \"{}\"\r\n", req.genre));
         cue.push_str(&format!("REM DATE {}\r\n", req.year));
         cue.push_str(&format!("REM DISCID {}\r\n", req.cddb_disc_id.to_uppercase()));
-        cue.push_str("REM COMMENT \"DiscSheet 0.2.0\"\r\n");
+        cue.push_str("REM COMMENT \"DiscSheet 0.3.0\"\r\n");
         cue.push_str(&format!("PERFORMER \"{}\"\r\n", req.album_artist.replace('"', "'")));
         cue.push_str(&format!("TITLE \"{}\"\r\n", req.album.replace('"', "'")));
         for (num, title, artist, fname) in &cue_entries {

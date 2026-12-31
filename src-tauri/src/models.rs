@@ -76,6 +76,8 @@ pub struct CoverCandidate {
     pub source: String,
     pub label: String,
     pub url: String,
+    #[serde(default)]
+    pub fallback_url: Option<String>,
     pub width: u32,
     pub height: u32,
     pub data_url: Option<String>,
@@ -231,6 +233,8 @@ pub struct RipRequest {
     pub cover_max_dim: u32,
     #[serde(default = "default_existing_policy")]
     pub existing_policy: String, // "skip" | "overwrite"
+    #[serde(default)]
+    pub id3_version: Option<String>, // "id3v23" | "id3v24" | "keep"
     pub album: String,
     pub album_artist: String,
     pub artist_sort: String,

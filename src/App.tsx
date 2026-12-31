@@ -5,8 +5,8 @@ import {
   cancelCdRip,
   checkExistingRipFiles,
   ejectOpticalDrive,
-  extractCdPreviewWav,
   fetchCoverResized,
+  getCdStreamUrl,
   getDefaultMusicDir,
   getEncodersDir,
   listEncoders,
@@ -22,6 +22,7 @@ import {
   scanMusicFolder,
   searchAlbumCovers,
   searchCdMetadata,
+  searchWebCovers,
   startCdRip,
   verifyAudioFiles,
 } from './api';
@@ -225,7 +226,7 @@ export default function App() {
   const [steSearch, setSteSearch] = useState<string>('');
   const [steSaving, setSteSaving] = useState(false);
   const [steVerifying, setSteVerifying] = useState(false);
-  const [steId3Version, setSteId3Version] = useState<'keep' | 'id3v23' | 'id3v24'>('keep');
+  const [steId3Version, setSteId3Version] = useState<'id3v23' | 'id3v24' | 'keep'>('id3v23');
 
   // Encoders & Settings
   const [encoders, setEncoders] = useState<EncoderPreset[]>([]);
@@ -240,6 +241,7 @@ export default function App() {
   const [optFolderJpg, setOptFolderJpg] = useState<boolean>(true);
   const [optCoverMaxDim, setOptCoverMaxDim] = useState<number>(1000);
   const [optExistingPolicy, setOptExistingPolicy] = useState<'skip' | 'overwrite'>('skip');
+  const [optReadOffsetOverride, setOptReadOffsetOverride] = useState<string>('');
 
   // Column visibility picker
   const [visibleCols, setVisibleCols] = useState<Record<OptionalColKey, boolean>>(DEFAULT_VISIBLE_COLS);
@@ -275,15 +277,18 @@ export default function App() {
   const [manualLoading, setManualLoading] = useState(false);
 
   const [coverModalOpen, setCoverModalOpen] = useState(false);
+  const [coverModalTab, setCoverModalTab] = useState<'web' | 'db'>('web');
   const [coverQuery, setCoverQuery] = useState('');
+  const [coverDirectUrl, setCoverDirectUrl] = useState('');
   const [coverCandidates, setCoverCandidates] = useState<CoverCandidate[]>([]);
   const [coverLoading, setCoverLoading] = useState(false);
+  const [coverApplying, setCoverApplying] = useState(false);
 
   const [fnModalOpen, setFnModalOpen] = useState(false);
   const [fnDir, setFnDir] = useState<'to-file' | 'to-tag'>('to-file');
   const [fnFormat, setFnFormat] = useState('%TRACK% - %TITLE%');
 
-  // Audition audio player (real HTML5 audio for local files + CD direct preview)
+  // Audition audio player (real HTML5 audio for local files + real-time CD HTTP streaming)
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const [playingTrack, setPlayingTrack] = useState<{
     id: string;
@@ -293,6 +298,7 @@ export default function App() {
     sourceLabel: string;
   } | null>(null);
   const [previewLoadingId, setPreviewLoadingId] = useState<string | null>(null);
+  const [playAutoNext, setPlayAutoNext] = useState(true);
   const [isPaused, setIsPaused] = useState(false);
   const [playCur, setPlayCur] = useState(0);
   const [playDur, setPlayDur] = useState(0);
@@ -850,17 +856,28 @@ export default function App() {
   };
 
   // Save STE modified tracks to REAL files on disk (Ctrl+S)
+  const mp3NeedsId3Convert = useMemo(() => {
+    if (steId3Version === 'keep') return false;
+    const expected = steId3Version === 'id3v23' ? 'ID3v2.3' : 'ID3v2.4';
+    return steTracks.some(
+      (t) => t.filePath.toLowerCase().endsWith('.mp3') && !t.tagFormat.includes(expected)
+    );
+  }, [steTracks, steId3Version]);
+
   const handleSaveSte = useCallback(async () => {
     if (steSaving) return;
-    const forceId3 = steId3Version !== 'keep';
-    if (steDirtyStats.dirtyRows === 0 && !forceId3) return;
+    if (steDirtyStats.dirtyRows === 0 && !mp3NeedsId3Convert) return;
 
+    const expectedId3 = steId3Version === 'id3v23' ? 'ID3v2.3' : steId3Version === 'id3v24' ? 'ID3v2.4' : '';
     const toSave: SteSaveItem[] = [];
     steTracks.forEach((tr) => {
       const base = steBaselineMap.get(tr.id);
       if (!base) return;
       const changed = STE_DIFF_KEYS.some((k) => (tr[k] ?? '') !== (base[k] ?? '')) || Boolean(tr.coverChanged);
-      const isMp3NeedsConvert = forceId3 && tr.filePath.toLowerCase().endsWith('.mp3');
+      const isMp3NeedsConvert =
+        Boolean(expectedId3) &&
+        tr.filePath.toLowerCase().endsWith('.mp3') &&
+        !tr.tagFormat.includes(expectedId3);
       if (!changed && !isMp3NeedsConvert) return;
       toSave.push({
         id: tr.id,
@@ -944,7 +961,7 @@ export default function App() {
     } finally {
       setSteSaving(false);
     }
-  }, [steSaving, steId3Version, steDirtyStats.dirtyRows, steTracks, steBaseline, steBaselineMap, optCoverMaxDim, showToast]);
+  }, [steSaving, steId3Version, mp3NeedsId3Convert, steDirtyStats.dirtyRows, steTracks, steBaseline, steBaselineMap, optCoverMaxDim, showToast]);
 
   // Execute rip for a given subset of tracks
   const runRipForTracks = async (
@@ -955,6 +972,16 @@ export default function App() {
       showToast('音楽CDを読み込み、リッピングするトラックを選択してください', 'retry');
       return;
     }
+
+    // Stop any active CD preview stream before ripping so optical drive isn't contested
+    if (playingTrack?.source === 'cd') {
+      audioRef.current?.pause();
+      if (audioRef.current) audioRef.current.src = '';
+      setPlayingTrack(null);
+    }
+
+    const parsedManualOffset = optReadOffsetOverride.trim() !== '' ? parseInt(optReadOffsetOverride.trim(), 10) : NaN;
+    const effectiveReadOffset = Number.isFinite(parsedManualOffset) ? parsedManualOffset : toc.readOffset;
 
     const targetNums = new Set(targets.map((t) => t.trackNumber));
     setRipping(true);
@@ -984,7 +1011,7 @@ export default function App() {
       const res = await startCdRip({
         driveLetter: toc.driveLetter,
         driveLabel: toc.driveLabel,
-        readOffset: toc.readOffset,
+        readOffset: effectiveReadOffset,
         cddbDiscId: toc.cddbDiscId,
         arId1: toc.arId1,
         arId2: toc.arId2,
@@ -999,6 +1026,7 @@ export default function App() {
         saveFolderJpg: optFolderJpg,
         coverMaxDim: optCoverMaxDim,
         existingPolicy: opts.existingPolicy,
+        id3Version: steId3Version,
         album: cdAlbum.album,
         albumArtist: cdAlbum.albumArtist,
         artistSort: cdAlbum.artistSort,
@@ -1469,7 +1497,7 @@ export default function App() {
       return;
     }
 
-    // 3. CD mode (before rip): read directly from optical drive into temp WAV buffer & play!
+    // 3. CD mode (before rip): stream full track in real-time via localhost HTTP WAV server (instant start, full length, seekable!)
     if (ripping) {
       showToast('リッピング中はCD直接試聴できません（完了済みの曲は再生可能）', 'retry');
       return;
@@ -1480,35 +1508,46 @@ export default function App() {
     }
 
     setPreviewLoadingId(row.id);
-    setStatusMsg(`Track ${row.num} をCDから直接バッファ読込中...`);
+    setStatusMsg(`Track ${row.num} をCDからリアルタイム再生開始中...`);
     try {
-      const preview = await extractCdPreviewWav({
+      const streamUrl = await getCdStreamUrl({
         driveLetter: toc.driveLetter,
-        trackNumber: row.trackNumber,
         startLba: row.startLba,
         lengthSectors: row.lengthSectors,
-        readOffset: toc.readOffset,
-        maxSecs: 60,
       });
-      const src = audioFileToSrc(preview.wavPath);
-      audio.src = src;
+      audio.src = streamUrl;
       audio.volume = playVol;
-      await audio.play();
+      setPlayCur(0);
+      setPlayDur(parseDurationSec(row.duration));
       setPlayingTrack({
         id: row.id,
         title: `${row.num} · ${row.title}`,
         artist: row.artist,
         source: 'cd',
-        sourceLabel: preview.isPartial ? `CD直接試聴 (先頭${preview.durationSec}秒)` : 'CD直接試聴',
+        sourceLabel: 'CD直接ストリーム再生',
       });
       setIsPaused(false);
-      setStatusMsg(`CD直接試聴中: Track ${row.num} · ${row.title}`);
+      await audio.play();
+      setStatusMsg(`CD直接再生中: Track ${row.num} · ${row.title}`);
     } catch (err) {
-      showToast(`CD直接試聴エラー: ${String(err)}`, 'fault');
+      showToast(`CD直接再生エラー: ${String(err)}`, 'fault');
       setStatusMsg(String(err));
     } finally {
       setPreviewLoadingId(null);
     }
+  };
+
+  // Previous / Next track navigation in the audition player
+  const handlePlayAdjacent = (delta: -1 | 1) => {
+    if (!playingTrack || visibleRows.length === 0) return;
+    const curIdx = visibleRows.findIndex((r) => r.id === playingTrack.id);
+    if (curIdx < 0) return;
+    const nextIdx = curIdx + delta;
+    if (nextIdx < 0 || nextIdx >= visibleRows.length) {
+      if (delta > 0) setIsPaused(true);
+      return;
+    }
+    handleTogglePlay(visibleRows[nextIdx]);
   };
 
   // 1-Click Japanese cleaners
@@ -1587,17 +1626,21 @@ export default function App() {
     }
   };
 
-  // Cover search modal (with editable query + Google Image Search integration)
-  const runCoverSearch = async (queryText: string, includeMb: boolean) => {
+  // Cover search modal (In-App Web Image Search tab + Music DB tab + direct URL import)
+  const runCoverSearch = async (tab: 'web' | 'db', queryText: string, includeMb: boolean) => {
     setCoverLoading(true);
     setCoverCandidates([]);
     try {
-      const cands = await searchAlbumCovers(
-        queryText.trim() || inspectorAlbum.album,
-        includeMb ? inspectorAlbum.albumArtist : '',
-        includeMb && mode === 'cd' ? cdAlbum.releaseId || null : null,
-        includeMb && mode === 'cd' ? cdAlbum.releaseGroupId || null : null
-      );
+      const q = queryText.trim() || `${inspectorAlbum.albumArtist} ${inspectorAlbum.album}`.trim();
+      const cands =
+        tab === 'web'
+          ? await searchWebCovers(q)
+          : await searchAlbumCovers(
+              includeMb ? inspectorAlbum.album : q,
+              includeMb ? inspectorAlbum.albumArtist : '',
+              includeMb && mode === 'cd' ? cdAlbum.releaseId || null : null,
+              includeMb && mode === 'cd' ? cdAlbum.releaseGroupId || null : null
+            );
       setCoverCandidates(cands);
     } catch (err) {
       showToast(`ジャケット検索失敗: ${String(err)}`, 'fault');
@@ -1606,24 +1649,39 @@ export default function App() {
     }
   };
 
-  const openCoverSearch = async () => {
+  const openCoverSearch = async (initialTab: 'web' | 'db' = 'web') => {
     const initialQ = `${inspectorAlbum.albumArtist} ${inspectorAlbum.album}`.trim();
+    setCoverModalTab(initialTab);
     setCoverQuery(initialQ);
+    setCoverDirectUrl('');
     setCoverModalOpen(true);
-    setCoverLoading(true);
-    setCoverCandidates([]);
+    await runCoverSearch(initialTab, initialQ, initialTab === 'db');
+  };
+
+  const applyCoverFromUrl = async (url: string, sourceLabel: string, fallbackUrl?: string | null) => {
+    const trimmed = url.trim();
+    if (!trimmed) return;
+    setCoverApplying(true);
     try {
-      const cands = await searchAlbumCovers(
-        inspectorAlbum.album,
-        inspectorAlbum.albumArtist,
-        mode === 'cd' ? cdAlbum.releaseId || null : null,
-        mode === 'cd' ? cdAlbum.releaseGroupId || null : null
-      );
-      setCoverCandidates(cands);
+      const res = await fetchCoverResized(trimmed, optCoverMaxDim, fallbackUrl);
+      const info = `${res.width}×${res.height} · ${sourceLabel}`;
+      if (mode === 'cd') {
+        setCdCoverUrl(res.dataUrl);
+        setCdCoverMeta(info);
+      } else if (activeSteRow) {
+        const folder = activeSteRow.folder;
+        setSteTracks((prev) =>
+          prev.map((t) =>
+            t.folder === folder ? { ...t, coverDataUrl: res.dataUrl, coverInfo: info, coverChanged: true } : t
+          )
+        );
+      }
+      setCoverModalOpen(false);
+      showToast(`ジャケットを取り込みました (${res.width}×${res.height} · ${sourceLabel})`, 'accurate');
     } catch (err) {
-      showToast(`ジャケット検索失敗: ${String(err)}`, 'fault');
+      showToast(String(err), 'fault');
     } finally {
-      setCoverLoading(false);
+      setCoverApplying(false);
     }
   };
 
@@ -1633,7 +1691,7 @@ export default function App() {
     const url = `https://www.google.com/search?tbm=isch&q=${encodeURIComponent(searchTerm)}`;
     try {
       await openExternalUrl(url);
-      showToast('Google画像検索を開きました。画像をコピーしてこの画面で Ctrl+V で貼付できます', 'accurate');
+      showToast('ブラウザでGoogle画像検索を開きました（画像をコピーして Ctrl+V でも貼付できます）', 'accurate');
     } catch (err) {
       showToast(String(err), 'fault');
     }
@@ -1689,12 +1747,18 @@ export default function App() {
       data-theme={theme}
       style={{ background: 'var(--chassis)', color: 'var(--ink-primary)' }}
     >
-      {/* Hidden real HTML5 Audio element for local & CD preview playback */}
+      {/* Hidden real HTML5 Audio element for local & real-time CD streaming playback */}
       <audio
         ref={audioRef}
         onTimeUpdate={() => setPlayCur(audioRef.current?.currentTime || 0)}
-        onLoadedMetadata={() => setPlayDur(audioRef.current?.duration || 0)}
-        onEnded={() => setIsPaused(true)}
+        onLoadedMetadata={() => {
+          const d = audioRef.current?.duration;
+          if (d && Number.isFinite(d) && d > 0) setPlayDur(d);
+        }}
+        onEnded={() => {
+          if (playAutoNext) handlePlayAdjacent(1);
+          else setIsPaused(true);
+        }}
       />
 
       {/* =========================================================
@@ -1965,12 +2029,12 @@ export default function App() {
               <select
                 className="ds-select ds-mono text-xs h-[29px]"
                 value={steId3Version}
-                onChange={(e) => setSteId3Version(e.target.value as 'keep' | 'id3v23' | 'id3v24')}
-                title="MP3保存時のID3タグバージョンを指定します"
+                onChange={(e) => setSteId3Version(e.target.value as 'id3v23' | 'id3v24' | 'keep')}
+                title="MP3保存時のID3タグバージョン（推奨: ID3v2.3）"
               >
+                <option value="id3v23">MP3: ID3v2.3 (推奨)</option>
+                <option value="id3v24">MP3: ID3v2.4 (UTF-8)</option>
                 <option value="keep">MP3: タグ形式維持</option>
-                <option value="id3v23">MP3: ID3v2.3へ統一</option>
-                <option value="id3v24">MP3: ID3v2.4へ統一</option>
               </select>
             )}
           </div>
@@ -1999,8 +2063,8 @@ export default function App() {
               変更を破棄
             </button>
             <button
-              className={`ds-btn ${steDirtyStats.dirtyRows > 0 || steId3Version !== 'keep' ? 'ds-btn-amber' : 'ds-btn-primary'}`}
-              disabled={(steDirtyStats.dirtyRows === 0 && steId3Version === 'keep') || steSaving}
+              className={`ds-btn ${steDirtyStats.dirtyRows > 0 || mp3NeedsId3Convert ? 'ds-btn-amber' : 'ds-btn-primary'}`}
+              disabled={(steDirtyStats.dirtyRows === 0 && !mp3NeedsId3Convert) || steSaving}
               onClick={handleSaveSte}
             >
               <span>
@@ -2008,7 +2072,7 @@ export default function App() {
                   ? '書込中...'
                   : steDirtyStats.dirtyRows > 0
                   ? `実ファイルへ保存 (${steDirtyStats.dirtyRows}曲 · Ctrl+S)`
-                  : steId3Version !== 'keep'
+                  : mp3NeedsId3Convert
                   ? `ID3形式変換して保存`
                   : '実ファイルへ保存 (Ctrl+S)'}
               </span>
@@ -2085,21 +2149,21 @@ export default function App() {
             </div>
             <div className="grid grid-cols-3 gap-1">
               <button
-                className="ds-btn ds-btn-subtle h-[26px] px-1.5 text-[11px]"
-                onClick={openCoverSearch}
-                title="Cover Art Archive / iTunes / Deezer から候補を選んで適用"
+                className="ds-btn ds-btn-subtle h-[26px] px-1 text-[11px]"
+                onClick={() => openCoverSearch('web')}
+                title="Web画像検索の結果をアプリ内で一覧表示し、クリック1つでジャケットに取り込みます"
               >
-                候補選択
+                Web画像検索
               </button>
               <button
-                className="ds-btn ds-btn-subtle h-[26px] px-1.5 text-[11px]"
-                onClick={() => openGoogleImageSearch()}
-                title="Google画像検索をブラウザで開き、コピーした画像を Ctrl+V で貼付"
+                className="ds-btn ds-btn-subtle h-[26px] px-1 text-[11px]"
+                onClick={() => openCoverSearch('db')}
+                title="Cover Art Archive / iTunes / Deezer の公式ジャケット候補から選択します"
               >
-                Google検索
+                DB候補
               </button>
               <button
-                className="ds-btn ds-btn-subtle h-[26px] px-1.5 text-[11px]"
+                className="ds-btn ds-btn-subtle h-[26px] px-1 text-[11px]"
                 onClick={() => coverInputRef.current?.click()}
                 title="ローカル画像ファイルを選択"
               >
@@ -2579,7 +2643,7 @@ export default function App() {
                                 ? '実ファイルを試聴'
                                 : hasLocalCd
                                 ? '取り込み済みローカルFLACを試聴'
-                                : 'CDドライブから直接試聴（先頭60秒）'
+                                : 'CDからリアルタイム直接再生（フル尺・シーク対応）'
                             }
                           >
                             {isLoadingPreview ? <span className="ds-spinner" style={{ width: 10, height: 10 }} /> : isPlayingThis ? '❚❚' : '▶'}
@@ -2757,7 +2821,11 @@ export default function App() {
                                       <span
                                         className="px-1.5 py-0.5 rounded truncate"
                                         style={arStyle}
-                                        title="AccurateRip v2: CDドライブの読込PCMが世界中のユーザー結果と1ビットも違わず一致したかの検証"
+                                        title={
+                                          tr.arStatus === 'mismatch'
+                                            ? 'AccurateRip 不一致: 別プレス盤（初回/再発/日本盤違い）またはドライブの Read Offset 差異の可能性があります。Verify ✓ ならFLAC変換自体は破損なく完全です。'
+                                            : 'AccurateRip v2: CDドライブの読込PCMが世界中のユーザー結果と1ビットも違わず一致したかの検証'
+                                        }
                                       >
                                         {tr.arText || 'AR —'}
                                       </span>
@@ -2895,18 +2963,35 @@ export default function App() {
 
           {/* Mini Real Audio Audition Player */}
           {playingTrack && (
-            <div className="h-10 shrink-0 flex items-center gap-3 px-3 border-t" style={{ background: 'var(--deck-elevated)', borderColor: 'var(--hairline)' }}>
-              <button
-                className="ds-play-btn playing shrink-0"
-                onClick={() => {
-                  const a = audioRef.current;
-                  if (!a) return;
-                  if (a.paused) { a.play(); setIsPaused(false); }
-                  else { a.pause(); setIsPaused(true); }
-                }}
-              >
-                {isPaused ? '▶' : '❚❚'}
-              </button>
+            <div className="h-10 shrink-0 flex items-center gap-2.5 px-3 border-t" style={{ background: 'var(--deck-elevated)', borderColor: 'var(--hairline)' }}>
+              <div className="flex items-center gap-1 shrink-0">
+                <button
+                  className="ds-btn px-1.5 h-7 text-xs"
+                  onClick={() => handlePlayAdjacent(-1)}
+                  title="前の曲へ"
+                >
+                  ⏮
+                </button>
+                <button
+                  className="ds-play-btn playing shrink-0"
+                  onClick={() => {
+                    const a = audioRef.current;
+                    if (!a) return;
+                    if (a.paused) { a.play().catch(() => {}); setIsPaused(false); }
+                    else { a.pause(); setIsPaused(true); }
+                  }}
+                  title={isPaused ? '再生' : '一時停止'}
+                >
+                  {isPaused ? '▶' : '❚❚'}
+                </button>
+                <button
+                  className="ds-btn px-1.5 h-7 text-xs"
+                  onClick={() => handlePlayAdjacent(1)}
+                  title="次の曲へ"
+                >
+                  ⏭
+                </button>
+              </div>
               <span
                 className="text-[10.5px] ds-mono px-1.5 py-0.5 rounded shrink-0"
                 style={{
@@ -2925,7 +3010,7 @@ export default function App() {
                 type="range"
                 min={0}
                 max={Math.max(1, playDur)}
-                value={playCur}
+                value={Math.min(playCur, Math.max(1, playDur))}
                 className="flex-1 accent-[var(--laser)] cursor-pointer h-1"
                 onChange={(e) => {
                   const v = Number(e.target.value);
@@ -2934,6 +3019,17 @@ export default function App() {
                 }}
               />
               <span className="text-[11px] ds-mono shrink-0" style={{ color: 'var(--ink-tertiary)' }}>{formatDuration(playDur)}</span>
+              <button
+                className="ds-btn px-2 h-6 text-[10.5px] ds-mono shrink-0"
+                style={{
+                  background: playAutoNext ? 'var(--laser-soft)' : 'transparent',
+                  color: playAutoNext ? 'var(--laser)' : 'var(--ink-tertiary)',
+                }}
+                onClick={() => setPlayAutoNext((v) => !v)}
+                title="曲の終了時に自動で次の曲へ進みます"
+              >
+                連続 {playAutoNext ? 'ON' : 'OFF'}
+              </button>
               <input
                 type="range"
                 min={0}
@@ -2951,6 +3047,7 @@ export default function App() {
                 className="ds-btn px-1.5 text-xs"
                 onClick={() => {
                   audioRef.current?.pause();
+                  if (audioRef.current) audioRef.current.src = '';
                   setPlayingTrack(null);
                 }}
               >
@@ -2974,7 +3071,11 @@ export default function App() {
             <span>
               {mode === 'cd'
                 ? activeDriveObj
-                  ? `AR v2 · Offset ${activeDriveObj.readOffset >= 0 ? '+' : ''}${activeDriveObj.readOffset}${activeDriveObj.offsetVerified ? '自動' : ''}`
+                  ? `AR v2 · Offset ${
+                      optReadOffsetOverride.trim() !== ''
+                        ? `${Number(optReadOffsetOverride) >= 0 ? '+' : ''}${optReadOffsetOverride}手動`
+                        : `${activeDriveObj.readOffset >= 0 ? '+' : ''}${activeDriveObj.readOffset}${activeDriveObj.offsetVerified ? '自動' : '既定'}`
+                    }`
                   : 'AR v2 待機'
                 : steDirtyStats.dirtyRows > 0
                 ? `未保存 ${steDirtyStats.dirtyRows}ファイル`
@@ -3007,7 +3108,7 @@ export default function App() {
         <>
           <div className="fixed inset-0 z-30" style={{ background: 'rgba(0,0,0,0.45)' }} onClick={() => setSettingsOpen(false)} />
           <aside
-            className="fixed top-0 right-0 bottom-0 w-[380px] max-w-[94vw] z-40 flex flex-col border-l"
+            className="fixed top-0 right-0 bottom-0 w-[390px] max-w-[94vw] z-40 flex flex-col border-l"
             style={{ background: 'var(--deck)', borderColor: 'var(--hairline-strong)', boxShadow: 'var(--panel-shadow)' }}
           >
             <div className="h-12 shrink-0 flex items-center justify-between px-4 border-b" style={{ borderColor: 'var(--hairline)' }}>
@@ -3050,8 +3151,8 @@ export default function App() {
               <div className="h-px" style={{ background: 'var(--hairline)' }} />
 
               <section className="space-y-2.5">
-                <h3 className="text-[11.5px] font-semibold" style={{ color: 'var(--ink-tertiary)' }}>リッピング・自動化</h3>
-                <div className="flex items-center justify-between">
+                <h3 className="text-[11.5px] font-semibold" style={{ color: 'var(--ink-tertiary)' }}>リッピング・タグ形式・精度</h3>
+                <div className="flex items-center justify-between gap-2">
                   <span>既に取り込み済みの曲</span>
                   <select
                     className="ds-select ds-mono"
@@ -3062,13 +3163,39 @@ export default function App() {
                     <option value="overwrite">上書きして再取得</option>
                   </select>
                 </div>
-                <div className="flex items-center justify-between">
+                <div className="flex items-center justify-between gap-2">
+                  <span>タグバージョン (MP3/WAV)</span>
+                  <select
+                    className="ds-select ds-mono"
+                    value={steId3Version}
+                    onChange={(e) => setSteId3Version(e.target.value as 'id3v23' | 'id3v24' | 'keep')}
+                  >
+                    <option value="id3v23">ID3v2.3（標準・推奨）</option>
+                    <option value="id3v24">ID3v2.4（UTF-8）</option>
+                    <option value="keep">既存形式を維持</option>
+                  </select>
+                </div>
+                <p className="text-[10.5px] leading-relaxed m-0" style={{ color: 'var(--ink-muted)' }}>
+                  ※ FLAC は仕様上 Vorbis Comment 固定です。MP3/WAV 取り込み・編集時に上記 ID3 設定が適用されます。
+                </p>
+                <div className="flex items-center justify-between gap-2">
                   <span>FLAC 並列スレッド (-j)</span>
                   <select className="ds-select ds-mono" value={threads} onChange={(e) => setThreads(Number(e.target.value))}>
                     <option value={8}>8 スレッド</option>
                     <option value={4}>4 スレッド</option>
                     <option value={2}>2 スレッド</option>
                   </select>
+                </div>
+                <div className="flex items-center justify-between gap-2">
+                  <span title="空欄時はドライブDBの自動値を使用。未登録ドライブでAR不一致になる場合、機種のRead Offsetを入力できます">
+                    Read Offset 手動補正
+                  </span>
+                  <input
+                    className="ds-input ds-mono w-28 text-right"
+                    placeholder={activeDriveObj ? `自動 (${activeDriveObj.readOffset >= 0 ? '+' : ''}${activeDriveObj.readOffset})` : '自動'}
+                    value={optReadOffsetOverride}
+                    onChange={(e) => setOptReadOffsetOverride(e.target.value)}
+                  />
                 </div>
                 <label className="flex items-center justify-between cursor-pointer">
                   <span>完了時にトレイ自動排出</span>
@@ -3083,7 +3210,7 @@ export default function App() {
                   <input type="checkbox" checked={optAccurateRip} onChange={(e) => setOptAccurateRip(e.target.checked)} className="accent-[var(--laser)]" />
                 </label>
                 <p className="text-[11px] leading-relaxed m-0" style={{ color: 'var(--ink-tertiary)' }}>
-                  ※ AR（CD読込精度のオンライン照合）と Verify（FLACのデコード＆MD5検証）は独立して実行・表示されます。
+                  ※ 「AR不一致 + Verify ✓」は、FLAC変換自体は完全（破損ゼロ）で、別プレス盤またはドライブの Read Offset 差異によりオンラインDBとCRCが異なる状態です。
                 </p>
               </section>
 
@@ -3186,81 +3313,97 @@ export default function App() {
         </div>
       )}
 
-      {/* COVER CANDIDATES MODAL */}
+      {/* COVER SELECTION MODAL (In-App Web Image Search + Music DB + Direct URL) */}
       {coverModalOpen && (
         <div className="fixed inset-0 z-40 flex items-center justify-center p-4" style={{ background: 'rgba(0,0,0,0.56)' }}>
-          <div className="w-full max-w-2xl rounded-lg border overflow-hidden" style={{ background: 'var(--deck)', borderColor: 'var(--hairline-strong)', boxShadow: 'var(--panel-shadow)' }}>
-            <div className="h-11 flex items-center justify-between px-4 border-b" style={{ borderColor: 'var(--hairline)' }}>
-              <span className="text-[13px] font-semibold">ジャケット候補を選択（Cover Art Archive / iTunes / Deezer）</span>
+          <div className="w-full max-w-3xl rounded-lg border overflow-hidden" style={{ background: 'var(--deck)', borderColor: 'var(--hairline-strong)', boxShadow: 'var(--panel-shadow)' }}>
+            <div className="h-11 flex items-center justify-between px-4 border-b gap-2" style={{ borderColor: 'var(--hairline)' }}>
+              <div className="flex items-center gap-3 min-w-0">
+                <span className="text-[13px] font-semibold shrink-0">ジャケットを検索して選択</span>
+                <div role="tablist" className="ds-seg">
+                  <button
+                    role="tab"
+                    className="ds-seg-btn"
+                    aria-selected={coverModalTab === 'web'}
+                    onClick={() => {
+                      setCoverModalTab('web');
+                      runCoverSearch('web', coverQuery, false);
+                    }}
+                  >
+                    Web画像検索（一覧選択）
+                  </button>
+                  <button
+                    role="tab"
+                    className="ds-seg-btn"
+                    aria-selected={coverModalTab === 'db'}
+                    onClick={() => {
+                      setCoverModalTab('db');
+                      runCoverSearch('db', coverQuery, true);
+                    }}
+                  >
+                    音楽DB (CAA / iTunes / Deezer)
+                  </button>
+                </div>
+              </div>
               <button className="ds-btn px-2" onClick={() => setCoverModalOpen(false)}>✕</button>
             </div>
             <div className="p-4 space-y-3">
               <div className="flex flex-wrap gap-2">
                 <input
-                  className="ds-input flex-1 min-w-[200px]"
-                  placeholder="検索キーワード（アーティスト名・アルバム名など）"
+                  className="ds-input flex-1 min-w-[220px]"
+                  placeholder="検索キーワード（アーティスト名・アルバム名・規格品番など）"
                   value={coverQuery}
                   onChange={(e) => setCoverQuery(e.target.value)}
-                  onKeyDown={(e) => e.key === 'Enter' && runCoverSearch(coverQuery, false)}
+                  onKeyDown={(e) => e.key === 'Enter' && runCoverSearch(coverModalTab, coverQuery, false)}
                 />
                 <button
                   className="ds-btn ds-btn-primary h-[29px] text-xs px-3"
                   disabled={coverLoading}
-                  onClick={() => runCoverSearch(coverQuery, false)}
+                  onClick={() => runCoverSearch(coverModalTab, coverQuery, false)}
                 >
-                  {coverLoading ? '検索中...' : '再検索'}
+                  {coverLoading ? '検索中...' : '検索'}
                 </button>
                 <button
-                  className="ds-btn ds-btn-subtle h-[29px] text-xs px-3"
+                  className="ds-btn ds-btn-subtle h-[29px] text-xs px-2.5"
                   onClick={() => openGoogleImageSearch(coverQuery)}
+                  title="外部ブラウザでGoogle画像検索を開く（画像をコピーしてCtrl+Vでも取込可能）"
                 >
-                  Google画像検索で開く ↗
+                  ブラウザでGoogle ↗
                 </button>
               </div>
 
-              {coverLoading ? (
-                <div className="py-12 flex flex-col items-center justify-center gap-2.5 text-center text-xs" style={{ color: 'var(--laser)' }}>
+              {coverLoading || coverApplying ? (
+                <div className="py-14 flex flex-col items-center justify-center gap-2.5 text-center text-xs" style={{ color: 'var(--laser)' }}>
                   <span className="ds-spinner ds-spinner-lg" />
-                  <span>Cover Art Archive・iTunes・Deezer から高画質候補を取得中...</span>
+                  <span>
+                    {coverApplying
+                      ? '選択した高画質ジャケットを取り込み・最適化中...'
+                      : coverModalTab === 'web'
+                      ? 'Web画像検索からジャケット候補を読み込み中...'
+                      : 'Cover Art Archive・iTunes・Deezer から候補を取得中...'}
+                  </span>
                 </div>
               ) : coverCandidates.length === 0 ? (
                 <div className="py-10 text-center space-y-2 text-xs" style={{ color: 'var(--ink-tertiary)' }}>
-                  <div>候補が見つかりませんでした。キーワードを調整して再検索するか、Google画像検索をお試しください。</div>
-                  <button className="ds-btn ds-btn-subtle text-xs" onClick={() => openGoogleImageSearch(coverQuery)}>
-                    Google画像検索で探す ↗
-                  </button>
+                  <div>候補が見つかりませんでした。キーワードを変えるか、もう一方のタブ・画像URL取込をお試しください。</div>
                 </div>
               ) : (
-                <div className="grid grid-cols-3 sm:grid-cols-4 gap-3 max-h-80 overflow-y-auto pr-1">
+                <div className="grid grid-cols-3 sm:grid-cols-4 gap-3 max-h-[360px] overflow-y-auto pr-1">
                   {coverCandidates.map((c, idx) => (
                     <button
-                      key={idx}
-                      className="text-left rounded-md border p-1.5 cursor-pointer hover:border-[var(--laser)] transition-colors"
+                      key={`${c.url}_${idx}`}
+                      className="text-left rounded-md border p-1.5 cursor-pointer hover:border-[var(--laser)] transition-colors group"
                       style={{ background: 'var(--tray-inset)', borderColor: 'var(--hairline)' }}
-                      onClick={async () => {
-                        try {
-                          const res = await fetchCoverResized(c.url, optCoverMaxDim);
-                          const info = `${res.width}×${res.height} · ${c.source}`;
-                          if (mode === 'cd') {
-                            setCdCoverUrl(res.dataUrl);
-                            setCdCoverMeta(info);
-                          } else if (activeSteRow) {
-                            const folder = activeSteRow.folder;
-                            setSteTracks((prev) =>
-                              prev.map((t) =>
-                                t.folder === folder ? { ...t, coverDataUrl: res.dataUrl, coverInfo: info, coverChanged: true } : t
-                              )
-                            );
-                          }
-                          setCoverModalOpen(false);
-                          showToast(`ジャケットを適用しました (${res.width}×${res.height} · ${c.source})`, 'accurate');
-                        } catch (err) {
-                          showToast(String(err), 'fault');
-                        }
-                      }}
+                      onClick={() => applyCoverFromUrl(c.url, c.source, c.fallbackUrl)}
                     >
-                      <div className="ds-cover-frame aspect-square w-full mb-1.5">
+                      <div className="ds-cover-frame aspect-square w-full mb-1.5 relative">
                         {c.dataUrl && <img src={c.dataUrl} alt={c.label} className="w-full h-full object-cover block" />}
+                        <div
+                          className="absolute inset-0 flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity text-[11px] font-semibold"
+                          style={{ background: 'rgba(10, 14, 18, 0.65)', color: '#fff' }}
+                        >
+                          クリックで取り込む
+                        </div>
                       </div>
                       <div className="text-[11px] font-medium truncate" title={c.label}>{c.label}</div>
                       <div className="text-[10px] ds-mono truncate" style={{ color: 'var(--ink-tertiary)' }}>
@@ -3271,8 +3414,21 @@ export default function App() {
                 </div>
               )}
 
-              <div className="text-[11px] pt-1 border-t flex items-center justify-between gap-2" style={{ borderColor: 'var(--hairline)', color: 'var(--ink-tertiary)' }}>
-                <span>※ Google画像検索などで画像を右クリック→「画像をコピー」し、この画面で <strong style={{ color: 'var(--ink-primary)' }}>Ctrl+V</strong> またはドロップでも即適用できます</span>
+              <div className="pt-2 border-t flex flex-wrap items-center gap-2" style={{ borderColor: 'var(--hairline)' }}>
+                <input
+                  className="ds-input ds-mono flex-1 min-w-[220px] text-[11.5px]"
+                  placeholder="または画像URL (https://...) を貼り付けて直接取り込み"
+                  value={coverDirectUrl}
+                  onChange={(e) => setCoverDirectUrl(e.target.value)}
+                  onKeyDown={(e) => e.key === 'Enter' && applyCoverFromUrl(coverDirectUrl, 'URL取込')}
+                />
+                <button
+                  className="ds-btn ds-btn-subtle h-[29px] text-xs px-3"
+                  disabled={!coverDirectUrl.trim() || coverApplying}
+                  onClick={() => applyCoverFromUrl(coverDirectUrl, 'URL取込')}
+                >
+                  URLから取込
+                </button>
               </div>
             </div>
           </div>

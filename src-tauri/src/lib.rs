@@ -3,6 +3,7 @@ mod encoder;
 mod metadata;
 mod models;
 mod offsets;
+mod preview;
 mod tags;
 
 use models::{
@@ -73,6 +74,11 @@ async fn search_album_covers(
 }
 
 #[tauri::command]
+async fn search_web_covers(query: String) -> Result<Vec<CoverCandidate>, String> {
+    metadata::search_web_covers(&query).await
+}
+
+#[tauri::command]
 async fn auto_fetch_cover(
     cover_url: Option<String>,
     mb_release_id: Option<String>,
@@ -93,8 +99,12 @@ async fn auto_fetch_cover(
 }
 
 #[tauri::command]
-async fn fetch_cover_resized(url: String, max_dim: u32) -> Result<ResizedImageResult, String> {
-    metadata::download_and_resize_cover(&url, max_dim).await
+async fn fetch_cover_resized(
+    url: String,
+    fallback_url: Option<String>,
+    max_dim: u32,
+) -> Result<ResizedImageResult, String> {
+    metadata::download_and_resize_cover(&url, fallback_url.as_deref(), max_dim).await
 }
 
 #[tauri::command]
@@ -131,6 +141,16 @@ async fn verify_audio_files(
     tokio::task::spawn_blocking(move || encoder::verify_audio_files(&app, items))
         .await
         .map_err(|e| format!("検証タスク実行失敗: {}", e))?
+}
+
+#[tauri::command]
+fn get_cd_stream_url(drive_letter: String, start_lba: u32, length_sectors: u32) -> String {
+    let port = preview::ensure_preview_server();
+    let drv_enc = drive_letter.replace(':', "%3A");
+    format!(
+        "http://127.0.0.1:{}/cd?drive={}&lba={}&sectors={}",
+        port, drv_enc, start_lba, length_sectors
+    )
 }
 
 #[tauri::command]
@@ -197,6 +217,7 @@ pub fn run() {
             lookup_cd_metadata,
             search_cd_metadata,
             search_album_covers,
+            search_web_covers,
             auto_fetch_cover,
             fetch_cover_resized,
             resize_cover_data_url,
@@ -205,6 +226,7 @@ pub fn run() {
             list_encoders,
             check_existing_rip_files,
             verify_audio_files,
+            get_cd_stream_url,
             extract_cd_preview_wav,
             open_external_url,
             start_cd_rip,

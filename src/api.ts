@@ -88,6 +88,10 @@ export async function searchAlbumCovers(
   });
 }
 
+export async function searchWebCovers(query: string): Promise<CoverCandidate[]> {
+  return invoke<CoverCandidate[]>('search_web_covers', { query });
+}
+
 export async function autoFetchCover(params: {
   coverUrl: string | null;
   mbReleaseId: string | null;
@@ -99,8 +103,16 @@ export async function autoFetchCover(params: {
   return invoke<AutoCoverResult | null>('auto_fetch_cover', params);
 }
 
-export async function fetchCoverResized(url: string, maxDim: number): Promise<ResizedImageResult> {
-  return invoke<ResizedImageResult>('fetch_cover_resized', { url, maxDim });
+export async function fetchCoverResized(
+  url: string,
+  maxDim: number,
+  fallbackUrl?: string | null
+): Promise<ResizedImageResult> {
+  return invoke<ResizedImageResult>('fetch_cover_resized', {
+    url,
+    fallbackUrl: fallbackUrl ?? null,
+    maxDim,
+  });
 }
 
 export async function resizeCoverDataUrl(dataUrl: string, maxDim: number): Promise<ResizedImageResult> {
@@ -127,6 +139,14 @@ export async function verifyAudioFiles(
 ): Promise<AudioVerifyResult[]> {
   if (!isTauri()) return [];
   return invoke<AudioVerifyResult[]>('verify_audio_files', { items });
+}
+
+export async function getCdStreamUrl(params: {
+  driveLetter: string;
+  startLba: number;
+  lengthSectors: number;
+}): Promise<string> {
+  return invoke<string>('get_cd_stream_url', params);
 }
 
 export async function extractCdPreviewWav(params: {

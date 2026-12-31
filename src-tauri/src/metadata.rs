@@ -4,7 +4,7 @@ use reqwest::Client;
 use serde_json::Value;
 use std::time::Duration;
 
-const USER_AGENT: &str = "DiscSheet/0.2.0 (https://github.com/masazero/discsheet)";
+const USER_AGENT: &str = "DiscSheet/0.3.0 (https://github.com/masazero/discsheet)";
 
 fn http_client_timeout(secs: u64) -> Result<Client, String> {
     Client::builder()
@@ -714,6 +714,7 @@ pub async fn search_covers(
                 source,
                 label,
                 url,
+                fallback_url: None,
                 width: res.original_width.max(w.min(res.original_width.max(1))),
                 height: res.original_height.max(h.min(res.original_height.max(1))),
                 data_url: Some(res.data_url),
@@ -731,14 +732,205 @@ pub async fn search_covers(
     Ok(out)
 }
 
-pub async fn download_and_resize_cover(url: &str, max_dim: u32) -> Result<crate::models::ResizedImageResult, String> {
-    let client = http_client()?;
-    let resp = client.get(url).send().await.map_err(|e| e.to_string())?;
-    if !resp.status().is_success() {
-        return Err(format!("ジャケット取得失敗 (HTTP {})", resp.status()));
+fn browser_http_client(secs: u64) -> Result<Client, String> {
+    Client::builder()
+        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0")
+        .timeout(Duration::from_secs(secs))
+        .build()
+        .map_err(|e| e.to_string())
+}
+
+fn unescape_html_entities(s: &str) -> String {
+    s.replace("&quot;", "\"")
+        .replace("&amp;", "&")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+}
+
+/// Extract image entries (murl, turl, title) from Bing Images async HTML response.
+fn parse_bing_image_cards(html: &str) -> Vec<(String, String, String)> {
+    let mut results = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut rest = html;
+
+    while let Some(pos) = rest.find(" m=\"{") {
+        let after = &rest[pos + 4..];
+        let Some(end_q) = after.find('"') else {
+            break;
+        };
+        let raw_attr = &after[..end_q];
+        rest = &after[end_q + 1..];
+
+        let unescaped = unescape_html_entities(raw_attr);
+        if let Ok(v) = serde_json::from_str::<Value>(&unescaped) {
+            let murl = v["murl"].as_str().unwrap_or("").trim().to_string();
+            let turl = v["turl"].as_str().unwrap_or("").trim().to_string();
+            let title = v["t"].as_str().unwrap_or("Web画像").trim().to_string();
+            if !murl.is_empty()
+                && (murl.starts_with("https://") || murl.starts_with("http://"))
+                && seen.insert(murl.clone())
+            {
+                results.push((murl, turl, title));
+            }
+        }
     }
-    let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
-    crate::tags::resize_image_bytes(&bytes, max_dim)
+
+    results
+}
+
+/// Search web images directly inside DiscSheet (Bing Images async + iTunes/Deezer fallback)
+/// so users can visually pick any album cover with 1 click.
+pub async fn search_web_covers(query: &str) -> Result<Vec<CoverCandidate>, String> {
+    let clean_q = normalize_search_term(query);
+    if clean_q.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let web_client = browser_http_client(8)?;
+    let search_q = if clean_q.contains("ジャケット") || clean_q.to_lowercase().contains("cover") || clean_q.to_lowercase().contains("album") {
+        clean_q.clone()
+    } else {
+        format!("{} ジャケット", clean_q)
+    };
+
+    let mut entries: Vec<(String, String, String, String)> = Vec::new(); // (source, title, url, thumb_url)
+    let mut seen = std::collections::HashSet::new();
+
+    // 1. Bing Images async HTML (returns full-res murl + fast Bing CDN turl)
+    if let Ok(resp) = web_client
+        .get("https://www.bing.com/images/async")
+        .header("Accept-Language", "ja,en-US;q=0.9,en;q=0.8")
+        .query(&[
+            ("q", search_q.as_str()),
+            ("first", "1"),
+            ("count", "24"),
+            ("mmasync", "1"),
+            ("adlt", "off"),
+        ])
+        .send()
+        .await
+    {
+        if resp.status().is_success() {
+            if let Ok(html) = resp.text().await {
+                for (murl, turl, title) in parse_bing_image_cards(&html) {
+                    if seen.insert(murl.clone()) {
+                        let thumb = if turl.starts_with("http") { turl } else { murl.clone() };
+                        entries.push(("Web検索".into(), title, murl, thumb));
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Supplement with iTunes JP & Deezer if Web search returned fewer than 8 items
+    if entries.len() < 8 {
+        if let Ok(api_client) = http_client() {
+            if let Ok(resp) = api_client
+                .get("https://itunes.apple.com/search")
+                .query(&[
+                    ("term", clean_q.as_str()),
+                    ("country", "jp"),
+                    ("entity", "album"),
+                    ("limit", "6"),
+                ])
+                .send()
+                .await
+            {
+                if let Ok(json) = resp.json::<Value>().await {
+                    if let Some(arr) = json["results"].as_array() {
+                        for item in arr {
+                            if let Some(u100) = item["artworkUrl100"].as_str() {
+                                let hi = u100.replace("100x100bb", "1200x1200bb");
+                                let thumb = u100.replace("100x100bb", "400x400bb");
+                                if seen.insert(hi.clone()) {
+                                    let title = format!(
+                                        "{} — {}",
+                                        item["collectionName"].as_str().unwrap_or(""),
+                                        item["artistName"].as_str().unwrap_or("")
+                                    );
+                                    entries.push(("iTunes JP".into(), title, hi, thumb));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    entries.truncate(16);
+
+    // Fetch thumbnails concurrently via fast CDN URLs so WebView renders all cards instantly
+    let mut handles = Vec::new();
+    for (source, label, murl, turl) in entries {
+        let cl = web_client.clone();
+        handles.push(tokio::spawn(async move {
+            let fetch_url = if !turl.is_empty() { &turl } else { &murl };
+            let resp = match cl.get(fetch_url).send().await {
+                Ok(r) if r.status().is_success() => r,
+                _ if fetch_url != &murl => match cl.get(&murl).send().await {
+                    Ok(r) if r.status().is_success() => r,
+                    _ => return None,
+                },
+                _ => return None,
+            };
+            let bytes = resp.bytes().await.ok()?;
+            let res = crate::tags::resize_image_bytes(&bytes, 360).ok()?;
+            Some(CoverCandidate {
+                source,
+                label,
+                url: murl,
+                fallback_url: if !turl.is_empty() { Some(turl) } else { None },
+                width: res.original_width,
+                height: res.original_height,
+                data_url: Some(res.data_url),
+            })
+        }));
+    }
+
+    let mut out = Vec::new();
+    for h in handles {
+        if let Ok(Some(cand)) = h.await {
+            out.push(cand);
+        }
+    }
+
+    Ok(out)
+}
+
+pub async fn download_and_resize_cover(
+    url: &str,
+    fallback_url: Option<&str>,
+    max_dim: u32,
+) -> Result<crate::models::ResizedImageResult, String> {
+    let client = browser_http_client(10)?;
+    let primary = client
+        .get(url)
+        .header("Accept", "image/avif,image/webp,image/apng,image/*,*/*;q=0.8")
+        .send()
+        .await;
+
+    if let Ok(resp) = primary {
+        if resp.status().is_success() {
+            if let Ok(bytes) = resp.bytes().await {
+                if let Ok(res) = crate::tags::resize_image_bytes(&bytes, max_dim) {
+                    return Ok(res);
+                }
+            }
+        }
+    }
+
+    if let Some(fb) = fallback_url.filter(|u| !u.trim().is_empty() && *u != url) {
+        let resp = client.get(fb).send().await.map_err(|e| e.to_string())?;
+        if resp.status().is_success() {
+            let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
+            return crate::tags::resize_image_bytes(&bytes, max_dim);
+        }
+    }
+
+    Err("画像のダウンロードに失敗しました（サイト側で直接取得が制限されている可能性があります）".to_string())
 }
 
 fn normalize_search_term(s: &str) -> String {

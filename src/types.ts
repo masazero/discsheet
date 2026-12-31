@@ -68,6 +68,7 @@ export interface CoverCandidate {
   source: string;
   label: string;
   url: string;
+  fallbackUrl?: string | null;
   width: number;
   height: number;
   dataUrl: string | null;
