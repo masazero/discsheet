@@ -3,15 +3,17 @@ use base64::{engine::general_purpose::STANDARD, Engine as _};
 use image::codecs::jpeg::JpegEncoder;
 use image::imageops::FilterType;
 use lofty::config::WriteOptions;
-use lofty::file::{AudioFile, TaggedFileExt};
+use lofty::file::{AudioFile, FileType, TaggedFileExt};
 use lofty::picture::{MimeType, Picture, PictureType};
 use lofty::probe::Probe;
 use lofty::tag::{Accessor, ItemKey, Tag, TagExt, TagType};
-use std::io::Cursor;
+use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
-const SUPPORTED_EXTS: &[&str] = &["flac", "mp3", "m4a", "mp4", "opus", "ogg", "wav", "aiff", "wv"];
+const SUPPORTED_EXTS: &[&str] = &[
+    "flac", "mp3", "m4a", "mp4", "aac", "opus", "ogg", "wav", "aiff", "aif", "wv", "ape", "mpc",
+];
 
 pub fn resize_image_bytes(raw: &[u8], max_dim: u32) -> Result<ResizedImageResult, String> {
     let img = image::load_from_memory(raw).map_err(|e| format!("画像の読み込みに失敗: {}", e))?;
@@ -89,13 +91,215 @@ pub fn scan_folder_tracks(folder_path: &str) -> Result<Vec<SteTrack>, String> {
 }
 
 fn detect_id3v2_version(path: &Path) -> Option<String> {
-    use std::io::Read;
     let mut f = std::fs::File::open(path).ok()?;
-    let mut hdr = [0u8; 5];
-    if f.read_exact(&mut hdr).is_ok() && &hdr[0..3] == b"ID3" {
+    let mut hdr = [0u8; 12];
+    let n = f.read(&mut hdr).ok()?;
+    if n >= 5 && &hdr[0..3] == b"ID3" {
         return Some(format!("ID3v2.{}", hdr[3]));
     }
+
+    // WAV (RIFF) or AIFF (FORM) embedded ID3 chunk detection
+    if n >= 12 && (&hdr[0..4] == b"RIFF" || &hdr[0..4] == b"FORM") {
+        let is_be = &hdr[0..4] == b"FORM";
+        let mut pos: u64 = 12;
+        for _ in 0..64 {
+            if f.seek(SeekFrom::Start(pos)).is_err() {
+                break;
+            }
+            let mut chdr = [0u8; 8];
+            if f.read_exact(&mut chdr).is_err() {
+                break;
+            }
+            let cid = &chdr[0..4];
+            let csize = if is_be {
+                u32::from_be_bytes([chdr[4], chdr[5], chdr[6], chdr[7]]) as u64
+            } else {
+                u32::from_le_bytes([chdr[4], chdr[5], chdr[6], chdr[7]]) as u64
+            };
+            if cid == b"id3 " || cid == b"ID3 " {
+                let mut id3_hdr = [0u8; 5];
+                if f.read_exact(&mut id3_hdr).is_ok() && &id3_hdr[0..3] == b"ID3" {
+                    return Some(format!("ID3v2.{}", id3_hdr[3]));
+                }
+            }
+            let padded = csize + (csize % 2);
+            pos = pos.saturating_add(8).saturating_add(padded);
+        }
+    }
+
     None
+}
+
+struct Mp3ExtraInfo {
+    channel_mode: &'static str,
+    bitrate_mode: Option<&'static str>, // Some("VBR") | Some("CBR")
+}
+
+/// Inspect the first valid MPEG audio frame header for MP3 channel mode (Stereo / Joint Stereo / Dual Mono / Mono)
+/// and VBR/CBR header markers (Xing / Info / VBRI).
+fn inspect_mp3_frame(path: &Path) -> Option<Mp3ExtraInfo> {
+    let mut f = std::fs::File::open(path).ok()?;
+    let mut start_offset: u64 = 0;
+
+    let mut id3 = [0u8; 10];
+    if f.read_exact(&mut id3).is_ok() && &id3[0..3] == b"ID3" {
+        let size = ((id3[6] as u64 & 0x7F) << 21)
+            | ((id3[7] as u64 & 0x7F) << 14)
+            | ((id3[8] as u64 & 0x7F) << 7)
+            | (id3[9] as u64 & 0x7F);
+        let footer = if (id3[5] & 0x10) != 0 { 10 } else { 0 };
+        start_offset = 10 + size + footer;
+    }
+
+    f.seek(SeekFrom::Start(start_offset)).ok()?;
+    let mut buf = vec![0u8; 4096];
+    let n = f.read(&mut buf).ok()?;
+    if n < 4 {
+        return None;
+    }
+
+    for i in 0..n.saturating_sub(4) {
+        if buf[i] == 0xFF && (buf[i + 1] & 0xE0) == 0xE0 {
+            let version = (buf[i + 1] >> 3) & 0x03;
+            let layer = (buf[i + 1] >> 1) & 0x03;
+            let bitrate_idx = (buf[i + 2] >> 4) & 0x0F;
+            let sr_idx = (buf[i + 2] >> 2) & 0x03;
+            if version == 1 || layer == 0 || bitrate_idx == 0x0F || sr_idx == 0x03 {
+                continue;
+            }
+            let ch_bits = (buf[i + 3] >> 6) & 0x03;
+            let channel_mode = match ch_bits {
+                0 => "Stereo (2ch)",
+                1 => "Joint Stereo (2ch)",
+                2 => "Dual Mono (2ch)",
+                _ => "Mono (1ch)",
+            };
+            let scan_end = (i + 256).min(n);
+            let frame_slice = &buf[i..scan_end];
+            let bitrate_mode = if frame_slice.windows(4).any(|w| w == b"Xing" || w == b"VBRI") {
+                Some("VBR")
+            } else if frame_slice.windows(4).any(|w| w == b"Info") {
+                Some("CBR")
+            } else {
+                None
+            };
+            return Some(Mp3ExtraInfo {
+                channel_mode,
+                bitrate_mode,
+            });
+        }
+    }
+    None
+}
+
+fn format_channels(channels: Option<u8>) -> Option<String> {
+    match channels {
+        Some(1) => Some("Mono (1ch)".to_string()),
+        Some(2) => Some("Stereo (2ch)".to_string()),
+        Some(6) => Some("5.1ch (6ch)".to_string()),
+        Some(8) => Some("7.1ch (8ch)".to_string()),
+        Some(n) if n > 0 => Some(format!("{}ch", n)),
+        _ => None,
+    }
+}
+
+fn format_file_size(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{:.0} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{} B", bytes)
+    }
+}
+
+fn build_audio_spec(path: &Path, tagged: &lofty::file::TaggedFile) -> String {
+    let props = tagged.properties();
+    let file_size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let dur_sec = props.duration().as_secs_f64();
+
+    let mp3_extra = if tagged.file_type() == FileType::Mpeg {
+        inspect_mp3_frame(path)
+    } else {
+        None
+    };
+
+    let codec_label = match tagged.file_type() {
+        FileType::Flac => "FLAC".to_string(),
+        FileType::Mpeg => match mp3_extra.as_ref().and_then(|m| m.bitrate_mode) {
+            Some(mode) => format!("MP3 ({})", mode),
+            None => "MP3".to_string(),
+        },
+        FileType::Mp4 => {
+            if props.bit_depth().is_some() {
+                "ALAC (M4A)".to_string()
+            } else {
+                "AAC (M4A)".to_string()
+            }
+        }
+        FileType::Wav => "WAV (PCM)".to_string(),
+        FileType::Aiff => "AIFF (PCM)".to_string(),
+        FileType::Opus => "Opus".to_string(),
+        FileType::Vorbis => "Ogg Vorbis".to_string(),
+        FileType::WavPack => "WavPack".to_string(),
+        FileType::Ape => "Monkey's Audio".to_string(),
+        FileType::Mpc => "Musepack".to_string(),
+        _ => path
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("AUDIO")
+            .to_ascii_uppercase(),
+    };
+
+    let mut parts: Vec<String> = vec![codec_label];
+
+    // Sample rate & bit depth
+    let sr_str = props.sample_rate().map(|sr| {
+        if sr % 1000 == 0 {
+            format!("{}kHz", sr / 1000)
+        } else {
+            format!("{:.1}kHz", sr as f64 / 1000.0)
+        }
+    });
+    let bd_str = props.bit_depth().map(|b| format!("{}bit", b));
+    match (sr_str, bd_str) {
+        (Some(sr), Some(bd)) => parts.push(format!("{} / {}", sr, bd)),
+        (Some(sr), None) => parts.push(sr),
+        (None, Some(bd)) => parts.push(bd),
+        (None, None) => {}
+    }
+
+    // Channel layout (Stereo / Joint Stereo / Mono / Multi-channel)
+    if let Some(ch_str) = mp3_extra
+        .as_ref()
+        .map(|m| m.channel_mode.to_string())
+        .or_else(|| format_channels(props.channels()))
+    {
+        parts.push(ch_str);
+    }
+
+    // Bitrate (audio_bitrate -> overall_bitrate -> estimated from size/duration)
+    let kbps = props
+        .audio_bitrate()
+        .filter(|&b| b > 0)
+        .or_else(|| props.overall_bitrate().filter(|&b| b > 0))
+        .or_else(|| {
+            if file_size > 0 && dur_sec > 0.5 {
+                Some(((file_size as f64 * 8.0) / 1000.0 / dur_sec).round() as u32)
+            } else {
+                None
+            }
+        });
+    if let Some(b) = kbps {
+        parts.push(format!("{} kbps", b));
+    }
+
+    // File size
+    if file_size > 0 {
+        parts.push(format_file_size(file_size));
+    }
+
+    parts.join(" · ")
 }
 
 pub fn detect_tag_format(path: &Path, tagged: &lofty::file::TaggedFile) -> String {
@@ -156,24 +360,7 @@ fn read_single_track(path: &Path, idx: usize) -> Result<SteTrack, String> {
     let dur_sec = props.duration().as_secs() as u32;
     let duration = format!("{}:{:02}", dur_sec / 60, dur_sec % 60);
 
-    let ext_upper = path
-        .extension()
-        .and_then(|s| s.to_str())
-        .unwrap_or("AUDIO")
-        .to_ascii_uppercase();
-    let sr_khz = props
-        .sample_rate()
-        .map(|sr| format!("{:.1}kHz", sr as f64 / 1000.0))
-        .unwrap_or_default();
-    let bits = props
-        .bit_depth()
-        .map(|b| format!("{}bit/", b))
-        .unwrap_or_default();
-    let kbps = props
-        .audio_bitrate()
-        .map(|b| format!(" · {} kbps", b))
-        .unwrap_or_default();
-    let spec = format!("{} {}{}{}", ext_upper, bits, sr_khz, kbps).trim().to_string();
+    let spec = build_audio_spec(path, &tagged);
     let tag_format = detect_tag_format(path, &tagged);
 
     let tag = tagged.primary_tag().or_else(|| tagged.first_tag());

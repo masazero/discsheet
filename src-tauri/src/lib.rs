@@ -4,6 +4,7 @@ mod metadata;
 mod models;
 mod offsets;
 mod preview;
+mod reading;
 mod tags;
 mod updater;
 
@@ -13,12 +14,18 @@ use models::{
     ResizedImageResult, RipCompleteResult, RipRequest, SteSaveItem, SteSaveResult, SteTrack,
     UpdateCheckResult, UpdateInstallRequest, UpdaterConfigStatus,
 };
+use reading::{SortReadingRequest, SortReadingResult};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tauri::{AppHandle, State};
 use tauri_plugin_opener::OpenerExt;
 
 pub struct RipCancelState(pub Arc<AtomicBool>);
+
+#[tauri::command]
+async fn generate_sort_readings(request: SortReadingRequest) -> Result<Vec<SortReadingResult>, String> {
+    reading::generate_sort_readings(request).await
+}
 
 #[tauri::command]
 fn get_app_version() -> String {
@@ -239,6 +246,7 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .manage(RipCancelState(Arc::new(AtomicBool::new(false))))
         .invoke_handler(tauri::generate_handler![
+            generate_sort_readings,
             get_app_version,
             get_updater_config,
             save_updater_token,

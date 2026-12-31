@@ -16,6 +16,8 @@ import type {
   ResizedImageResult,
   RipCompleteResult,
   RipProgressEvent,
+  SortReadingRequest,
+  SortReadingResult,
   SteSaveItem,
   SteSaveResult,
   SteTrack,
@@ -205,7 +207,7 @@ export function audioFileToSrc(filePath: string): string {
 }
 
 export async function getAppVersion(): Promise<string> {
-  if (!isTauri()) return '0.4.0';
+  if (!isTauri()) return '0.5.0';
   return invoke<string>('get_app_version');
 }
 
@@ -222,8 +224,8 @@ export async function saveUpdaterToken(token: string | null): Promise<UpdaterCon
 export async function checkForUpdates(): Promise<UpdateCheckResult> {
   if (!isTauri()) {
     return {
-      currentVersion: '0.4.0',
-      latestVersion: '0.4.0',
+      currentVersion: '0.5.0',
+      latestVersion: '0.5.0',
       hasUpdate: false,
       authRequired: false,
       releaseUrl: 'https://github.com/masazero/discsheet/releases',
@@ -233,7 +235,7 @@ export async function checkForUpdates(): Promise<UpdateCheckResult> {
       assetApiUrl: null,
       downloadUrl: null,
       assetSize: 0,
-      message: '最新バージョン (v0.4.0) を使用中です',
+      message: '最新バージョン (v0.5.0) を使用中です',
     };
   }
   return invoke<UpdateCheckResult>('check_for_updates');
@@ -247,4 +249,15 @@ export async function downloadAndInstallUpdate(request: UpdateInstallRequest): P
 export async function onUpdateProgress(cb: (ev: UpdateProgressEvent) => void): Promise<UnlistenFn> {
   if (!isTauri()) return () => {};
   return listen<UpdateProgressEvent>('update-progress', (event) => cb(event.payload));
+}
+
+export async function generateSortReadings(request: SortReadingRequest): Promise<SortReadingResult[]> {
+  if (!isTauri()) {
+    return request.items.map((it) => ({
+      id: it.id,
+      reading: it.text.replace(/^(The|A|An)\s+/i, '').trim(),
+      source: 'rule',
+    }));
+  }
+  return invoke<SortReadingResult[]>('generate_sort_readings', { request });
 }

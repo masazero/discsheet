@@ -8,6 +8,7 @@ import {
   downloadAndInstallUpdate,
   ejectOpticalDrive,
   fetchCoverResized,
+  generateSortReadings,
   getAppVersion,
   getCdStreamUrl,
   getDefaultMusicDir,
@@ -40,6 +41,7 @@ import type {
   DriveInfo,
   EncoderPreset,
   MetadataCandidate,
+  SortReadingItem,
   SteSaveItem,
   SteTrack,
   UpdateCheckResult,
@@ -53,6 +55,13 @@ import {
   sanitizePathPart,
   toHalfWidth,
 } from './utils/text';
+import {
+  describeCdAudioSpec,
+  detectTagFamilyFromFormat,
+  getFieldCompat,
+  resolveTagFamilyForExtension,
+  TAG_FAMILY_INFO,
+} from './utils/tagCompat';
 
 type Mode = 'cd' | 'ste';
 type ColKey =
@@ -104,7 +113,7 @@ const OPTIONAL_COL_DEFS: OptionalColDef[] = [
   { key: 'composer', label: '作曲', width: '130px', group: 'basic' },
   { key: 'titleSort', label: 'Sort(読み)', width: '140px', group: 'basic' },
   { key: 'filename', label: 'ファイル名', width: '210px', mono: true, steOnly: true, group: 'basic' },
-  { key: 'tagFormat', label: 'タグ形式', width: '124px', mono: true, steOnly: true, readOnly: true, group: 'basic' },
+  { key: 'tagFormat', label: 'タグ形式', width: '124px', mono: true, readOnly: true, group: 'basic' },
   { key: 'album', label: 'アルバム', width: '160px', steOnly: true, group: 'album' },
   { key: 'albumArtist', label: 'アルバムアーティスト', width: '150px', steOnly: true, group: 'album' },
   { key: 'year', label: '発売年', width: '68px', mono: true, align: 'center', steOnly: true, group: 'album' },
@@ -251,6 +260,9 @@ export default function App() {
   const [optCoverMaxDim, setOptCoverMaxDim] = useState<number>(1000);
   const [optExistingPolicy, setOptExistingPolicy] = useState<'skip' | 'overwrite'>('skip');
   const [optReadOffsetOverride, setOptReadOffsetOverride] = useState<string>('');
+  const [optSortScript, setOptSortScript] = useState<'hiragana' | 'katakana'>('hiragana');
+  const [optSortUseWiki, setOptSortUseWiki] = useState<boolean>(true);
+  const [sortGenerating, setSortGenerating] = useState<boolean>(false);
 
   // Column visibility picker
   const [visibleCols, setVisibleCols] = useState<Record<OptionalColKey, boolean>>(DEFAULT_VISIBLE_COLS);
@@ -298,7 +310,7 @@ export default function App() {
   const [fnFormat, setFnFormat] = useState('%TRACK% - %TITLE%');
 
   // Software Version & Auto-Updater state
-  const [appVersion, setAppVersion] = useState<string>('0.4.0');
+  const [appVersion, setAppVersion] = useState<string>('0.5.0');
   const [updaterConfig, setUpdaterConfig] = useState<UpdaterConfigStatus>({
     hasToken: false,
     repo: 'masazero/discsheet',
@@ -422,6 +434,10 @@ export default function App() {
   }, [steTracks, steBaselineMap]);
 
   const getCellVal = (row: CdTrackRow | SteTrack, key: ColKey): string => {
+    if (key === 'tagFormat' && mode === 'cd') {
+      const ext = encoders.find((e) => e.id === codecId)?.extension || 'flac';
+      return TAG_FAMILY_INFO[resolveTagFamilyForExtension(ext, steId3Version)].shortLabel;
+    }
     const rec = row as unknown as Record<string, unknown>;
     return String(rec[key] ?? '');
   };
@@ -581,18 +597,70 @@ export default function App() {
       setCdTracks(merged);
       setCdBaseline(merged.map((t) => ({ ...t })));
 
+      // Automatically compute Japanese Sort readings (MS-IME + Wikipedia) in parallel with cover art
+      const sortItems: SortReadingItem[] = [];
+      if (cand.albumArtist) {
+        sortItems.push({ id: '__artist__', text: cand.albumArtist, kind: 'artist' });
+      }
+      if (cand.album) {
+        sortItems.push({ id: '__album__', text: cand.album, kind: 'album' });
+      }
+      merged.forEach((tr) => {
+        if (!tr.titleSort && tr.title && !/^Track \d+$/i.test(tr.title)) {
+          sortItems.push({ id: tr.id, text: tr.title, kind: 'title' });
+        }
+      });
+
+      const sortPromise =
+        sortItems.length > 0
+          ? generateSortReadings({
+              items: sortItems,
+              script: optSortScript,
+              useWikipedia: optSortUseWiki,
+            }).catch(() => [])
+          : Promise.resolve([]);
+
       setCoverFetching(true);
       setCdCoverUrl(null);
       setCdCoverMeta('ジャケット自動取得中...');
       try {
-        const res = await autoFetchCover({
-          coverUrl: cand.coverUrl,
-          mbReleaseId: cand.source === 'musicbrainz' ? cand.releaseId : null,
-          mbReleaseGroupId: cand.releaseGroupId || null,
-          album: cand.album,
-          artist: cand.albumArtist,
-          maxDim: optCoverMaxDim,
-        });
+        const [res, readings] = await Promise.all([
+          autoFetchCover({
+            coverUrl: cand.coverUrl,
+            mbReleaseId: cand.source === 'musicbrainz' ? cand.releaseId : null,
+            mbReleaseGroupId: cand.releaseGroupId || null,
+            album: cand.album,
+            artist: cand.albumArtist,
+            maxDim: optCoverMaxDim,
+          }),
+          sortPromise,
+        ]);
+
+        if (readings.length > 0) {
+          const map = new Map(readings.map((r) => [r.id, r.reading]));
+          const aRead = map.get('__artist__');
+          const alRead = map.get('__album__');
+          if (aRead || alRead) {
+            setCdAlbum((prev) => ({
+              ...prev,
+              artistSort: aRead || prev.artistSort,
+              albumSort: alRead || prev.albumSort,
+            }));
+          }
+          setCdTracks((prev) =>
+            prev.map((tr) => {
+              const r = map.get(tr.id);
+              return r && !tr.titleSort ? { ...tr, titleSort: r } : tr;
+            })
+          );
+          setCdBaseline((prev) =>
+            prev.map((tr) => {
+              const r = map.get(tr.id);
+              return r && !tr.titleSort ? { ...tr, titleSort: r } : tr;
+            })
+          );
+        }
+
         if (res) {
           setCdCoverUrl(res.dataUrl);
           setCdCoverMeta(`${res.width}×${res.height} · ${res.source}`);
@@ -605,7 +673,7 @@ export default function App() {
         setCoverFetching(false);
       }
     },
-    [optCoverMaxDim]
+    [optCoverMaxDim, optSortScript, optSortUseWiki]
   );
 
   // Scan optical drive TOC + parallel CDDB lookup
@@ -1710,14 +1778,68 @@ export default function App() {
     showToast('トラック番号を 01〜 連番で振り直しました');
   };
 
-  const handleAutoSort = () => {
-    pushHistory();
-    updateInspectorField('artistSort', guessSortKey(inspectorAlbum.albumArtist));
-    updateInspectorField('albumSort', guessSortKey(inspectorAlbum.album));
-    updateCells((row) => {
-      if (!row.titleSort) row.titleSort = guessSortKey(row.title);
-    }, false);
-    showToast('Sortタグを自動補完しました', 'accurate');
+  const handleAutoSort = async () => {
+    if (sortGenerating) return;
+    const items: SortReadingItem[] = [];
+    if (inspectorAlbum.albumArtist.trim()) {
+      items.push({ id: '__artist__', text: inspectorAlbum.albumArtist.trim(), kind: 'artist' });
+    }
+    if (inspectorAlbum.album.trim()) {
+      items.push({ id: '__album__', text: inspectorAlbum.album.trim(), kind: 'album' });
+    }
+    visibleRows.forEach((row) => {
+      if (row.title.trim()) {
+        items.push({ id: row.id, text: row.title.trim(), kind: 'title' });
+      }
+    });
+    if (items.length === 0) {
+      showToast('読みを生成する項目がありません', 'retry');
+      return;
+    }
+
+    setSortGenerating(true);
+    setStatusMsg('MS-IME / Wikipedia から読み(Sortタグ)を生成中...');
+    try {
+      const results = await generateSortReadings({
+        items,
+        script: optSortScript,
+        useWikipedia: optSortUseWiki,
+      });
+      const map = new Map(results.map((r) => [r.id, r]));
+      const wikiCount = results.filter((r) => r.source === 'wikipedia').length;
+      const imeCount = results.filter((r) => r.source === 'msime').length;
+
+      pushHistory();
+      const aRes = map.get('__artist__');
+      const alRes = map.get('__album__');
+      if (aRes?.reading) updateInspectorField('artistSort', aRes.reading);
+      if (alRes?.reading) updateInspectorField('albumSort', alRes.reading);
+
+      updateCells((row) => {
+        const hit = map.get(row.id);
+        if (hit?.reading) row.titleSort = hit.reading;
+      }, false);
+
+      const scriptLabel = optSortScript === 'katakana' ? 'カタカナ' : 'ひらがな';
+      const detailParts: string[] = [];
+      if (wikiCount > 0) detailParts.push(`Wikipedia ${wikiCount}件`);
+      if (imeCount > 0) detailParts.push(`MS-IME ${imeCount}件`);
+      const detail = detailParts.length > 0 ? ` (${detailParts.join(' · ')})` : '';
+      const msg = `Sort(読み)を${scriptLabel}で自動生成しました${detail}`;
+      setStatusMsg(msg);
+      showToast(msg, 'accurate');
+    } catch (err) {
+      // Fallback to rule-based sort key if backend call fails
+      pushHistory();
+      updateInspectorField('artistSort', guessSortKey(inspectorAlbum.albumArtist));
+      updateInspectorField('albumSort', guessSortKey(inspectorAlbum.album));
+      updateCells((row) => {
+        if (!row.titleSort) row.titleSort = guessSortKey(row.title);
+      }, false);
+      showToast(`簡易Sort生成を適用しました (${String(err)})`, 'retry');
+    } finally {
+      setSortGenerating(false);
+    }
   };
 
   const handleDoReplace = () => {
@@ -1836,9 +1958,24 @@ export default function App() {
   );
   const unfinishedCount = cdTracks.length - existingOrDoneCount;
   const hasSteMp3 = useMemo(
-    () => steTracks.some((t) => t.filePath.toLowerCase().endsWith('.mp3')),
+    () =>
+      steTracks.some((t) => {
+        const lower = t.filePath.toLowerCase();
+        return lower.endsWith('.mp3') || lower.endsWith('.wav') || lower.endsWith('.aiff') || lower.endsWith('.aif');
+      }),
     [steTracks]
   );
+  const cdExt = (activeCodec?.extension || 'flac').toLowerCase();
+  const isCdId3Format = cdExt === 'mp3' || cdExt === 'wav' || cdExt === 'aiff' || cdExt === 'aif';
+  const cdTargetTagFamily = resolveTagFamilyForExtension(cdExt, steId3Version);
+  const activeTagFamily =
+    mode === 'cd'
+      ? cdTargetTagFamily
+      : activeSteRow
+      ? detectTagFamilyFromFormat(activeSteRow.tagFormat, activeSteRow.filePath)
+      : 'vorbis';
+  const activeTagMeta = TAG_FAMILY_INFO[activeTagFamily];
+  const cdAudioSpecText = describeCdAudioSpec(activeCodec);
   const pathPreviewText = useMemo(() => {
     if (!sampleTrack) return '—';
     if (mode === 'ste' && 'filePath' in sampleTrack) return sampleTrack.filePath;
@@ -2146,6 +2283,30 @@ export default function App() {
                 </option>
               ))}
             </select>
+            {isCdId3Format ? (
+              <select
+                className="ds-select ds-mono h-[33px] text-[11.5px]"
+                value={steId3Version === 'keep' ? 'id3v23' : steId3Version}
+                onChange={(e) => setSteId3Version(e.target.value as 'id3v23' | 'id3v24')}
+                title="取り込み時に書き込む ID3 タグバージョン"
+              >
+                <option value="id3v23">タグ: ID3v2.3 (推奨)</option>
+                <option value="id3v24">タグ: ID3v2.4 (UTF-8)</option>
+              </select>
+            ) : (
+              <span
+                className="h-[33px] px-2.5 rounded-md border inline-flex items-center gap-1.5 text-[11.5px] ds-mono shrink-0"
+                style={{
+                  background: 'var(--tray-inset)',
+                  borderColor: 'var(--hairline)',
+                  color: 'var(--laser)',
+                }}
+                title={`${activeTagMeta.label} — ${activeTagMeta.summary}`}
+              >
+                <span style={{ color: 'var(--ink-tertiary)' }}>タグ:</span>
+                <span>{activeTagMeta.shortLabel}</span>
+              </span>
+            )}
             <button
               className={`ds-btn ${ripping ? 'ds-btn-danger' : 'ds-btn-primary'}`}
               onClick={handleStartOrCancelRip}
@@ -2186,16 +2347,30 @@ export default function App() {
               {steVerifying && <span className="ds-spinner" />}
               <span>{steVerifying ? 'MD5検証中...' : 'FLAC検証 (MD5)'}</span>
             </button>
+            {activeSteRow && (
+              <span
+                className="h-[29px] px-2 rounded-md border inline-flex items-center gap-1.5 text-[11px] ds-mono shrink-0"
+                style={{
+                  background: 'var(--tray-inset)',
+                  borderColor: 'var(--hairline)',
+                  color: 'var(--laser)',
+                }}
+                title={`選択中の実ファイルのタグ形式: ${activeSteRow.tagFormat} (${activeTagMeta.summary})`}
+              >
+                <span style={{ color: 'var(--ink-tertiary)' }}>タグ:</span>
+                <span>{activeSteRow.tagFormat}</span>
+              </span>
+            )}
             {hasSteMp3 && (
               <select
                 className="ds-select ds-mono text-xs h-[29px]"
                 value={steId3Version}
                 onChange={(e) => setSteId3Version(e.target.value as 'id3v23' | 'id3v24' | 'keep')}
-                title="MP3保存時のID3タグバージョン（推奨: ID3v2.3）"
+                title="MP3/WAV 保存時の ID3 タグバージョン（推奨: ID3v2.3）"
               >
-                <option value="id3v23">MP3: ID3v2.3 (推奨)</option>
-                <option value="id3v24">MP3: ID3v2.4 (UTF-8)</option>
-                <option value="keep">MP3: タグ形式維持</option>
+                <option value="id3v23">MP3/WAV書込: ID3v2.3 (推奨)</option>
+                <option value="id3v24">MP3/WAV書込: ID3v2.4 (UTF-8)</option>
+                <option value="keep">MP3/WAV書込: 既存形式を維持</option>
               </select>
             )}
           </div>
@@ -2376,10 +2551,19 @@ export default function App() {
 
             {/* Sort Tags */}
             <div className="p-2 rounded-md border space-y-1.5" style={{ background: 'var(--deck)', borderColor: 'var(--hairline)' }}>
-              <div className="flex items-center justify-between">
-                <span className="text-[10.5px] font-semibold" style={{ color: 'var(--ink-secondary)' }}>Sortタグ（並び替え用）</span>
-                <button className="text-[10.5px] hover:underline cursor-pointer" style={{ color: 'var(--laser)' }} onClick={handleAutoSort}>
-                  読み自動補完
+              <div className="flex items-center justify-between gap-1">
+                <span className="text-[10.5px] font-semibold" style={{ color: 'var(--ink-secondary)' }}>
+                  Sortタグ（{optSortScript === 'katakana' ? 'カタカナ' : 'ひらがな'}）
+                </span>
+                <button
+                  className="text-[10.5px] hover:underline cursor-pointer inline-flex items-center gap-1 disabled:opacity-50"
+                  style={{ color: 'var(--laser)' }}
+                  disabled={sortGenerating}
+                  onClick={handleAutoSort}
+                  title="Windows標準 MS-IME と Wikipedia 日本語版からアーティスト・アルバム・全曲の読み(Sortタグ)を自動生成します"
+                >
+                  {sortGenerating && <span className="ds-spinner" style={{ width: 10, height: 10 }} />}
+                  <span>{sortGenerating ? '読み生成中...' : '読み自動生成'}</span>
                 </button>
               </div>
               <div className="grid grid-cols-2 gap-1.5">
@@ -2447,19 +2631,26 @@ export default function App() {
               </div>
             </div>
 
-            {/* Live Output Path / Real File Spec */}
-            <div className="mt-0.5 p-2 rounded-md border space-y-1" style={{ background: 'var(--tray-inset)', borderColor: 'var(--hairline)' }}>
-              <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5">
+            {/* Live Output Spec / Real File Detail + Tag Version */}
+            <div className="mt-0.5 p-2 rounded-md border space-y-1.5" style={{ background: 'var(--tray-inset)', borderColor: 'var(--hairline)' }}>
+              <div className="flex items-center justify-between gap-2">
                 <span className="text-[11px] font-medium whitespace-nowrap" style={{ color: 'var(--ink-tertiary)' }}>
-                  {mode === 'cd' ? '出力パスプレビュー' : '実ファイル情報'}
+                  {mode === 'cd' ? '出力仕様・タグ形式' : '実ファイル詳細・タグ形式'}
                 </span>
-                <span className="text-[10.5px] ds-mono whitespace-nowrap" style={{ color: 'var(--accurate)' }}>
-                  {mode === 'cd'
-                    ? `${activeCodec?.shortName || 'FLAC'}${optWriteCue ? ' · CUE付' : ''}`
-                    : activeSteRow?.spec || '—'}
+                <span
+                  className="text-[10.5px] ds-mono px-1.5 py-0.5 rounded truncate"
+                  style={{ background: 'var(--laser-soft)', color: 'var(--laser)' }}
+                  title={activeTagMeta.summary}
+                >
+                  {mode === 'cd' ? activeTagMeta.shortLabel : activeSteRow?.tagFormat || '—'}
                 </span>
               </div>
-              <div className="text-[11px] ds-mono break-all leading-relaxed" style={{ color: 'var(--ink-secondary)' }}>
+              <div className="text-[10.5px] ds-mono leading-snug" style={{ color: 'var(--accurate)' }}>
+                {mode === 'cd'
+                  ? `${cdAudioSpecText}${optWriteCue ? ' · CUE付' : ''}`
+                  : activeSteRow?.spec || 'ファイル未選択'}
+              </div>
+              <div className="text-[10.5px] ds-mono break-all leading-relaxed pt-1 border-t" style={{ borderColor: 'var(--hairline)', color: 'var(--ink-secondary)' }}>
                 {pathPreviewText}
               </div>
             </div>
@@ -2498,7 +2689,7 @@ export default function App() {
                 <button
                   className="ds-btn ds-btn-subtle text-xs gap-1"
                   onClick={() => setColMenuOpen((v) => !v)}
-                  title="表示するタグ列（コメント・レーベル・BPM・作詞・編曲・タグ形式など）をカスタマイズ"
+                  title="表示するタグ列と、現在のタグバージョンとの互換性（◎標準 / △拡張 / ✕非対応）を確認・カスタマイズ"
                 >
                   <span>表示列 ({editableCols.length}) ▾</span>
                 </button>
@@ -2506,11 +2697,11 @@ export default function App() {
                   <>
                     <div className="fixed inset-0 z-20" onClick={() => setColMenuOpen(false)} />
                     <div
-                      className="absolute right-0 top-full mt-1 w-72 rounded-lg border p-3 z-30 space-y-2.5"
+                      className="absolute right-0 top-full mt-1 w-[340px] rounded-lg border p-3 z-30 space-y-2.5"
                       style={{ background: 'var(--deck)', borderColor: 'var(--hairline-strong)', boxShadow: 'var(--panel-shadow)' }}
                     >
-                      <div className="flex items-center justify-between">
-                        <span className="text-[11.5px] font-semibold">表示するタグ項目</span>
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[11.5px] font-semibold">表示するタグ項目と互換性</span>
                         <button
                           className="text-[11px] hover:underline cursor-pointer"
                           style={{ color: 'var(--laser)' }}
@@ -2518,6 +2709,16 @@ export default function App() {
                         >
                           標準に戻す
                         </button>
+                      </div>
+                      <div
+                        className="px-2 py-1.5 rounded border text-[11px] flex items-center justify-between gap-2"
+                        style={{ background: 'var(--tray-inset)', borderColor: 'var(--hairline)' }}
+                        title={activeTagMeta.summary}
+                      >
+                        <span style={{ color: 'var(--ink-tertiary)' }}>対象タグ形式:</span>
+                        <span className="ds-mono font-semibold truncate" style={{ color: 'var(--laser)' }}>
+                          {activeTagMeta.label}
+                        </span>
                       </div>
                       {(['basic', 'album', 'detail'] as const).map((grp) => {
                         const defs = OPTIONAL_COL_DEFS.filter((d) => d.group === grp && (!d.steOnly || mode === 'ste'));
@@ -2527,25 +2728,57 @@ export default function App() {
                           <div key={grp} className="space-y-1">
                             <div className="text-[10.5px] font-medium" style={{ color: 'var(--ink-tertiary)' }}>{grpTitle}</div>
                             <div className="grid grid-cols-2 gap-1">
-                              {defs.map((d) => (
-                                <label
-                                  key={d.key}
-                                  className="inline-flex items-center gap-1.5 text-[11.5px] cursor-pointer px-1 py-0.5 rounded hover:bg-[var(--cell-hover)]"
-                                  style={{ color: 'var(--ink-secondary)' }}
-                                >
-                                  <input
-                                    type="checkbox"
-                                    checked={visibleCols[d.key]}
-                                    onChange={(e) => setVisibleCols((prev) => ({ ...prev, [d.key]: e.target.checked }))}
-                                    className="accent-[var(--laser)]"
-                                  />
-                                  <span className="truncate">{d.label}</span>
-                                </label>
-                              ))}
+                              {defs.map((d) => {
+                                const compat = getFieldCompat(d.key, activeTagFamily);
+                                const badgeColor =
+                                  compat?.level === 'native'
+                                    ? 'var(--accurate)'
+                                    : compat?.level === 'extended'
+                                    ? 'var(--retry)'
+                                    : 'var(--fault)';
+                                return (
+                                  <label
+                                    key={d.key}
+                                    className="inline-flex items-center justify-between gap-1 text-[11.5px] cursor-pointer px-1.5 py-0.5 rounded hover:bg-[var(--cell-hover)]"
+                                    style={{ color: 'var(--ink-secondary)' }}
+                                    title={
+                                      compat
+                                        ? `${d.label} [${compat.symbol} ${compat.shortLabel}]\n格納先: ${compat.frame}\n${compat.note}`
+                                        : d.label
+                                    }
+                                  >
+                                    <span className="inline-flex items-center gap-1.5 min-w-0">
+                                      <input
+                                        type="checkbox"
+                                        checked={visibleCols[d.key]}
+                                        onChange={(e) => setVisibleCols((prev) => ({ ...prev, [d.key]: e.target.checked }))}
+                                        className="accent-[var(--laser)] shrink-0"
+                                      />
+                                      <span className="truncate">{d.label}</span>
+                                    </span>
+                                    {compat && (
+                                      <span
+                                        className="text-[10px] ds-mono shrink-0 font-semibold"
+                                        style={{ color: badgeColor }}
+                                      >
+                                        {compat.symbol}
+                                      </span>
+                                    )}
+                                  </label>
+                                );
+                              })}
                             </div>
                           </div>
                         );
                       })}
+                      <div
+                        className="pt-2 border-t flex items-center justify-between text-[10px] ds-mono"
+                        style={{ borderColor: 'var(--hairline)', color: 'var(--ink-tertiary)' }}
+                      >
+                        <span><span style={{ color: 'var(--accurate)' }}>◎</span> 標準フレーム</span>
+                        <span><span style={{ color: 'var(--retry)' }}>△</span> 拡張(TXXX等)</span>
+                        <span><span style={{ color: 'var(--fault)' }}>✕</span> 非対応/制限</span>
+                      </div>
                     </div>
                   </>
                 )}
@@ -2748,12 +2981,34 @@ export default function App() {
                       />
                     </th>
                     <th style={{ width: '34px', textAlign: 'center', padding: 0 }} title="試聴（取り込み前はCD直接再生・取り込み後はFLAC再生）">▶</th>
-                    {editableCols.map((col) => (
-                      <th key={col.key} style={{ width: col.width, textAlign: col.align || 'left' }}>
-                        <span className="ds-mono mr-1" style={{ color: 'var(--ink-muted)', fontWeight: 400 }}>{col.letter}</span>
-                        {col.label}
-                      </th>
-                    ))}
+                    {editableCols.map((col) => {
+                      const compat = getFieldCompat(col.key, activeTagFamily);
+                      const warnColor = compat?.level === 'unsupported' ? 'var(--fault)' : 'var(--retry)';
+                      return (
+                        <th
+                          key={col.key}
+                          style={{ width: col.width, textAlign: col.align || 'left' }}
+                          title={
+                            compat
+                              ? `${col.label}（${activeTagMeta.shortLabel}）: ${compat.symbol} ${compat.shortLabel}\n格納先: ${compat.frame}\n${compat.note}`
+                              : col.key === 'tagFormat'
+                              ? `タグ形式（${activeTagMeta.label}）`
+                              : col.label
+                          }
+                        >
+                          <span className="ds-mono mr-1" style={{ color: 'var(--ink-muted)', fontWeight: 400 }}>{col.letter}</span>
+                          <span>{col.label}</span>
+                          {compat && compat.level !== 'native' && (
+                            <span
+                              className="ds-mono ml-1 text-[10px] font-semibold"
+                              style={{ color: warnColor }}
+                            >
+                              {compat.symbol}
+                            </span>
+                          )}
+                        </th>
+                      );
+                    })}
                     <th style={{ width: '56px', textAlign: 'right' }}>時間</th>
                     <th style={{ width: mode === 'cd' ? '234px' : '168px' }}>
                       {mode === 'cd' ? 'AR / Verify（独立検証）' : '実ファイル同期 / MD5'}
@@ -3446,6 +3701,26 @@ export default function App() {
                 <p className="text-[10.5px] leading-relaxed m-0" style={{ color: 'var(--ink-muted)' }}>
                   ※ FLAC は仕様上 Vorbis Comment 固定です。MP3/WAV 取り込み・編集時に上記 ID3 設定が適用されます。
                 </p>
+                <div className="flex items-center justify-between gap-2">
+                  <span>Sort(読み) 自動生成形式</span>
+                  <select
+                    className="ds-select ds-mono"
+                    value={optSortScript}
+                    onChange={(e) => setOptSortScript(e.target.value as 'hiragana' | 'katakana')}
+                  >
+                    <option value="hiragana">全角ひらがな（標準・推奨）</option>
+                    <option value="katakana">全角カタカナ</option>
+                  </select>
+                </div>
+                <label className="flex items-center justify-between cursor-pointer">
+                  <span>Wikipedia日本語版で難読アーティスト読み補完</span>
+                  <input
+                    type="checkbox"
+                    checked={optSortUseWiki}
+                    onChange={(e) => setOptSortUseWiki(e.target.checked)}
+                    className="accent-[var(--laser)]"
+                  />
+                </label>
                 <div className="flex items-center justify-between gap-2">
                   <span>FLAC 並列スレッド (-j)</span>
                   <select className="ds-select ds-mono" value={threads} onChange={(e) => setThreads(Number(e.target.value))}>

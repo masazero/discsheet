@@ -307,3 +307,21 @@ export interface UpdaterConfigStatus {
   hasToken: boolean;
   repo: string;
 }
+
+export interface SortReadingItem {
+  id: string;
+  text: string;
+  kind: 'artist' | 'album' | 'title';
+}
+
+export interface SortReadingRequest {
+  items: SortReadingItem[];
+  script: 'hiragana' | 'katakana';
+  useWikipedia: boolean;
+}
+
+export interface SortReadingResult {
+  id: string;
+  reading: string;
+  source: 'wikipedia' | 'msime' | 'rule';
+}
