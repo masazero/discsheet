@@ -44,6 +44,7 @@ export interface MetadataCandidate {
   sourceLabel: string;
   confidence: number;
   releaseId: string;
+  releaseGroupId?: string | null;
   album: string;
   albumArtist: string;
   artistSort: string;
@@ -54,6 +55,13 @@ export interface MetadataCandidate {
   catalog: string;
   coverUrl: string | null;
   tracks: MetadataTrack[];
+}
+
+export interface AutoCoverResult {
+  dataUrl: string;
+  width: number;
+  height: number;
+  source: string;
 }
 
 export interface CoverCandidate {

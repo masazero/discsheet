@@ -6,8 +6,8 @@ mod offsets;
 mod tags;
 
 use models::{
-    CdTocInfo, CoverCandidate, DriveInfo, EncoderPreset, MetadataCandidate, ResizedImageResult,
-    RipCompleteResult, RipRequest, SteSaveItem, SteSaveResult, SteTrack,
+    AutoCoverResult, CdTocInfo, CoverCandidate, DriveInfo, EncoderPreset, MetadataCandidate,
+    ResizedImageResult, RipCompleteResult, RipRequest, SteSaveItem, SteSaveResult, SteTrack,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -61,6 +61,26 @@ async fn search_album_covers(
     mb_release_id: Option<String>,
 ) -> Result<Vec<CoverCandidate>, String> {
     metadata::search_covers(&album, &artist, mb_release_id.as_deref()).await
+}
+
+#[tauri::command]
+async fn auto_fetch_cover(
+    cover_url: Option<String>,
+    mb_release_id: Option<String>,
+    mb_release_group_id: Option<String>,
+    album: String,
+    artist: String,
+    max_dim: u32,
+) -> Result<Option<AutoCoverResult>, String> {
+    metadata::auto_fetch_cover(
+        cover_url.as_deref(),
+        mb_release_id.as_deref(),
+        mb_release_group_id.as_deref(),
+        &album,
+        &artist,
+        max_dim,
+    )
+    .await
 }
 
 #[tauri::command]
@@ -119,6 +139,7 @@ pub fn run() {
             lookup_cd_metadata,
             search_cd_metadata,
             search_album_covers,
+            auto_fetch_cover,
             fetch_cover_resized,
             resize_cover_data_url,
             scan_music_folder,

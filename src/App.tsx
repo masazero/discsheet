@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   audioFileToSrc,
+  autoFetchCover,
   cancelCdRip,
   ejectOpticalDrive,
   fetchCoverResized,
@@ -404,14 +405,24 @@ export default function App() {
       setCdTracks(merged);
       setCdBaseline(merged.map((t) => ({ ...t })));
 
-      if (cand.coverUrl) {
-        try {
-          const res = await fetchCoverResized(cand.coverUrl, optCoverMaxDim);
+      setCdCoverMeta('ジャケット自動取得中...');
+      try {
+        const res = await autoFetchCover({
+          coverUrl: cand.coverUrl,
+          mbReleaseId: cand.source === 'musicbrainz' ? cand.releaseId : null,
+          mbReleaseGroupId: cand.releaseGroupId || null,
+          album: cand.album,
+          artist: cand.albumArtist,
+          maxDim: optCoverMaxDim,
+        });
+        if (res) {
           setCdCoverUrl(res.dataUrl);
-          setCdCoverMeta(`${res.width}×${res.height} · ${cand.sourceLabel}`);
-        } catch {
-          // keep existing or empty cover
+          setCdCoverMeta(`${res.width}×${res.height} · ${res.source}`);
+        } else {
+          setCdCoverMeta('未検出（「ジャケ検索」/ Ctrl+V可）');
         }
+      } catch {
+        setCdCoverMeta('未検出（「ジャケ検索」/ Ctrl+V可）');
       }
     },
     [optCoverMaxDim]

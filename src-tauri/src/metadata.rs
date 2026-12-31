@@ -1,10 +1,10 @@
-use crate::models::{CdTocInfo, CoverCandidate, MetadataCandidate, MetadataTrack};
+use crate::models::{AutoCoverResult, CdTocInfo, CoverCandidate, MetadataCandidate, MetadataTrack};
 use encoding_rs::{EUC_JP, SHIFT_JIS};
 use reqwest::Client;
 use serde_json::Value;
 use std::time::Duration;
 
-const USER_AGENT: &str = "DiscSheet/0.1.0 (https://github.com/masazero/discsheet)";
+const USER_AGENT: &str = "DiscSheet/0.1.2 (https://github.com/masazero/discsheet)";
 
 fn http_client() -> Result<Client, String> {
     Client::builder()
@@ -43,7 +43,7 @@ pub async fn lookup_by_toc(toc: &CdTocInfo) -> Vec<MetadataCandidate> {
 async fn lookup_musicbrainz_discid(mb_disc_id: &str) -> Result<Vec<MetadataCandidate>, String> {
     let client = http_client()?;
     let url = format!(
-        "https://musicbrainz.org/ws/2/discid/{}?inc=recordings+artists+artist-credits+labels&fmt=json",
+        "https://musicbrainz.org/ws/2/discid/{}?inc=recordings+artists+artist-credits+labels+release-groups&fmt=json",
         mb_disc_id
     );
     let resp = client.get(&url).send().await.map_err(|e| e.to_string())?;
@@ -56,6 +56,7 @@ async fn lookup_musicbrainz_discid(mb_disc_id: &str) -> Result<Vec<MetadataCandi
     let mut candidates = Vec::new();
     for rel in releases.iter().take(4) {
         let rel_id = rel["id"].as_str().unwrap_or("").to_string();
+        let rg_id = rel["release-group"]["id"].as_str().map(|s| s.to_string());
         let album = rel["title"].as_str().unwrap_or("").to_string();
         let year = rel["date"].as_str().unwrap_or("").chars().take(4).collect::<String>();
         let (album_artist, artist_sort) = extract_artist_credit(&rel["artist-credit"]);
@@ -116,6 +117,7 @@ async fn lookup_musicbrainz_discid(mb_disc_id: &str) -> Result<Vec<MetadataCandi
             source_label: "MusicBrainz".to_string(),
             confidence: 99,
             release_id: rel_id,
+            release_group_id: rg_id,
             album,
             album_artist,
             artist_sort,
@@ -303,6 +305,7 @@ fn parse_xmcd(
         source_label: source_label.to_string(),
         confidence: 90,
         release_id: disc_id.to_string(),
+        release_group_id: None,
         album,
         album_artist,
         artist_sort: String::new(),
@@ -404,6 +407,7 @@ async fn search_itunes_jp(query: &str) -> Result<Vec<MetadataCandidate>, String>
             source_label: "iTunes JP".to_string(),
             confidence: 95,
             release_id: col_id.to_string(),
+            release_group_id: None,
             album,
             album_artist,
             artist_sort: String::new(),
@@ -441,12 +445,13 @@ async fn search_musicbrainz_query(query: &str) -> Result<Vec<MetadataCandidate>,
         }
         // Fetch tracks for this release
         let detail_url = format!(
-            "https://musicbrainz.org/ws/2/release/{}?inc=recordings+artists+artist-credits+labels&fmt=json",
+            "https://musicbrainz.org/ws/2/release/{}?inc=recordings+artists+artist-credits+labels+release-groups&fmt=json",
             rel_id
         );
         let Ok(dr) = client.get(&detail_url).send().await else { continue };
         let Ok(dj) = dr.json::<Value>().await else { continue };
 
+        let rg_id = dj["release-group"]["id"].as_str().map(|s| s.to_string());
         let album = dj["title"].as_str().unwrap_or("").to_string();
         let year = dj["date"].as_str().unwrap_or("").chars().take(4).collect();
         let (album_artist, artist_sort) = extract_artist_credit(&dj["artist-credit"]);
@@ -487,6 +492,7 @@ async fn search_musicbrainz_query(query: &str) -> Result<Vec<MetadataCandidate>,
             source_label: "MusicBrainz".to_string(),
             confidence: 92,
             release_id: rel_id.clone(),
+            release_group_id: rg_id,
             album,
             album_artist,
             artist_sort,
@@ -584,6 +590,148 @@ pub async fn download_and_resize_cover(url: &str, max_dim: u32) -> Result<crate:
     }
     let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
     crate::tags::resize_image_bytes(&bytes, max_dim)
+}
+
+fn normalize_search_term(s: &str) -> String {
+    s.chars()
+        .map(|c| match c {
+            '\u{FF01}'..='\u{FF5E}' => char::from_u32(c as u32 - 0xFEE0).unwrap_or(c),
+            '\u{3000}' => ' ',
+            _ => c,
+        })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+async fn try_download_cover(
+    client: &Client,
+    url: &str,
+    max_dim: u32,
+    source_label: &str,
+) -> Option<AutoCoverResult> {
+    let resp = client.get(url).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let bytes = resp.bytes().await.ok()?;
+    let resized = crate::tags::resize_image_bytes(&bytes, max_dim).ok()?;
+    Some(AutoCoverResult {
+        data_url: resized.data_url,
+        width: resized.width,
+        height: resized.height,
+        source: source_label.to_string(),
+    })
+}
+
+async fn try_itunes_cover(
+    client: &Client,
+    term: &str,
+    country: &str,
+    max_dim: u32,
+) -> Option<AutoCoverResult> {
+    if term.trim().is_empty() {
+        return None;
+    }
+    let resp = client
+        .get("https://itunes.apple.com/search")
+        .query(&[
+            ("term", term),
+            ("country", country),
+            ("entity", "album"),
+            ("limit", "5"),
+        ])
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let json: Value = resp.json().await.ok()?;
+    let results = json["results"].as_array()?;
+    let label = if country == "jp" { "iTunes JP" } else { "iTunes US" };
+    for item in results.iter().take(3) {
+        if let Some(u100) = item["artworkUrl100"].as_str() {
+            let hi = u100.replace("100x100bb", "1200x1200bb");
+            if let Some(res) = try_download_cover(client, &hi, max_dim, label).await {
+                return Some(res);
+            }
+            let med = u100.replace("100x100bb", "600x600bb");
+            if let Some(res) = try_download_cover(client, &med, max_dim, label).await {
+                return Some(res);
+            }
+        }
+    }
+    None
+}
+
+/// 4-stage automatic album cover fetcher:
+/// 1) Direct candidate URL -> 2) Cover Art Archive Release -> 3) Cover Art Archive Release Group -> 4) iTunes JP / US Search API
+pub async fn auto_fetch_cover(
+    cover_url: Option<&str>,
+    mb_release_id: Option<&str>,
+    mb_release_group_id: Option<&str>,
+    album: &str,
+    artist: &str,
+    max_dim: u32,
+) -> Result<Option<AutoCoverResult>, String> {
+    let client = http_client()?;
+
+    // Stage 1: Direct URL (e.g. iTunes search result or CAA front-1200)
+    if let Some(url) = cover_url.filter(|u| !u.trim().is_empty()) {
+        let label = if url.contains("mzstatic") || url.contains("itunes") {
+            "iTunes JP"
+        } else {
+            "Cover Art Archive"
+        };
+        if let Some(res) = try_download_cover(&client, url, max_dim, label).await {
+            return Ok(Some(res));
+        }
+    }
+
+    // Stage 2: Cover Art Archive (Release /front fallback when /front-1200 is absent)
+    if let Some(rel_id) = mb_release_id.filter(|s| s.len() >= 32) {
+        let front_url = format!("https://coverartarchive.org/release/{}/front", rel_id);
+        if let Some(res) = try_download_cover(&client, &front_url, max_dim, "Cover Art Archive").await {
+            return Ok(Some(res));
+        }
+    }
+
+    // Stage 3: Cover Art Archive (Release Group — covers other pressings of the same album!)
+    if let Some(rg_id) = mb_release_group_id.filter(|s| s.len() >= 32) {
+        let rg_1200 = format!("https://coverartarchive.org/release-group/{}/front-1200", rg_id);
+        if let Some(res) = try_download_cover(&client, &rg_1200, max_dim, "Cover Art Archive").await {
+            return Ok(Some(res));
+        }
+        let rg_front = format!("https://coverartarchive.org/release-group/{}/front", rg_id);
+        if let Some(res) = try_download_cover(&client, &rg_front, max_dim, "Cover Art Archive").await {
+            return Ok(Some(res));
+        }
+    }
+
+    // Stage 4: iTunes Search API (JP first, then US; both "artist album" and album-only)
+    let clean_album = normalize_search_term(album);
+    let clean_artist = normalize_search_term(artist);
+    let combined = format!("{} {}", clean_artist, clean_album).trim().to_string();
+
+    if !combined.is_empty() {
+        if let Some(res) = try_itunes_cover(&client, &combined, "jp", max_dim).await {
+            return Ok(Some(res));
+        }
+    }
+    if !clean_album.is_empty() && clean_album != combined {
+        if let Some(res) = try_itunes_cover(&client, &clean_album, "jp", max_dim).await {
+            return Ok(Some(res));
+        }
+    }
+    if !combined.is_empty() {
+        if let Some(res) = try_itunes_cover(&client, &combined, "us", max_dim).await {
+            return Ok(Some(res));
+        }
+    }
+
+    Ok(None)
 }
 
 /// Fetch AccurateRip v2 binary database entry and return map of track_index -> Vec<(crc, confidence)>.

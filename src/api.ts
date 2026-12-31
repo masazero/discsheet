@@ -3,6 +3,7 @@ import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { open } from '@tauri-apps/plugin-dialog';
 import { openPath } from '@tauri-apps/plugin-opener';
 import type {
+  AutoCoverResult,
   CdTocInfo,
   CoverCandidate,
   DriveInfo,
@@ -67,6 +68,17 @@ export async function searchAlbumCovers(
   mbReleaseId: string | null
 ): Promise<CoverCandidate[]> {
   return invoke<CoverCandidate[]>('search_album_covers', { album, artist, mbReleaseId });
+}
+
+export async function autoFetchCover(params: {
+  coverUrl: string | null;
+  mbReleaseId: string | null;
+  mbReleaseGroupId: string | null;
+  album: string;
+  artist: string;
+  maxDim: number;
+}): Promise<AutoCoverResult | null> {
+  return invoke<AutoCoverResult | null>('auto_fetch_cover', params);
 }
 
 export async function fetchCoverResized(url: string, maxDim: number): Promise<ResizedImageResult> {

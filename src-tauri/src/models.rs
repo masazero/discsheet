@@ -56,6 +56,8 @@ pub struct MetadataCandidate {
     pub source_label: String,
     pub confidence: u8,
     pub release_id: String,
+    #[serde(default)]
+    pub release_group_id: Option<String>,
     pub album: String,
     pub album_artist: String,
     pub artist_sort: String,
@@ -231,4 +233,13 @@ pub struct ResizedImageResult {
     pub original_width: u32,
     pub original_height: u32,
     pub bytes: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutoCoverResult {
+    pub data_url: String,
+    pub width: u32,
+    pub height: u32,
+    pub source: String,
 }
