@@ -16,6 +16,7 @@ import {
   getUpdaterConfig,
   listEncoders,
   listOpticalDrives,
+  loadAppSettings,
   lookupCdMetadata,
   onRipProgress,
   onUpdateProgress,
@@ -24,6 +25,7 @@ import {
   pickFolderDialog,
   readCdToc,
   resizeCoverDataUrl,
+  saveAppSettings,
   saveSteTracks,
   saveUpdaterToken,
   scanMusicFolder,
@@ -215,8 +217,37 @@ const EMPTY_ALBUM: AlbumMeta = {
   catalog: '',
 };
 
+function readCachedSettingsSync(): Record<string, unknown> {
+  try {
+    const raw = window.localStorage.getItem('discsheet_settings_v1');
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object') return parsed as Record<string, unknown>;
+    }
+  } catch {
+    // ignore
+  }
+  return {};
+}
+
+function mergeVisibleCols(raw: unknown): Record<OptionalColKey, boolean> {
+  const merged: Record<OptionalColKey, boolean> = { ...DEFAULT_VISIBLE_COLS };
+  if (raw && typeof raw === 'object') {
+    const obj = raw as Record<string, unknown>;
+    (Object.keys(DEFAULT_VISIBLE_COLS) as OptionalColKey[]).forEach((k) => {
+      if (typeof obj[k] === 'boolean') merged[k] = obj[k] as boolean;
+    });
+  }
+  return merged;
+}
+
 export default function App() {
-  const [theme, setTheme] = useState<'dark' | 'light'>('dark');
+  const [initCfg] = useState<Record<string, unknown>>(() => readCachedSettingsSync());
+  const settingsLoadedRef = useRef(false);
+
+  const [theme, setTheme] = useState<'dark' | 'light'>(
+    initCfg.theme === 'light' ? 'light' : 'dark'
+  );
   const [mode, setMode] = useState<Mode>('cd');
 
   // Optical Drives & CD state
@@ -244,28 +275,60 @@ export default function App() {
   const [steSearch, setSteSearch] = useState<string>('');
   const [steSaving, setSteSaving] = useState(false);
   const [steVerifying, setSteVerifying] = useState(false);
-  const [steId3Version, setSteId3Version] = useState<'id3v23' | 'id3v24' | 'keep'>('id3v23');
+  const [steId3Version, setSteId3Version] = useState<'id3v23' | 'id3v24' | 'keep'>(
+    initCfg.steId3Version === 'id3v24' || initCfg.steId3Version === 'keep' ? initCfg.steId3Version : 'id3v23'
+  );
 
-  // Encoders & Settings
+  // Encoders & Settings (auto-persisted to %APPDATA%\DiscSheet\settings.json & localStorage)
   const [encoders, setEncoders] = useState<EncoderPreset[]>([]);
   const [encodersDir, setEncodersDir] = useState<string>('');
-  const [codecId, setCodecId] = useState<string>('flac');
-  const [threads, setThreads] = useState<number>(8);
-  const [outputBaseDir, setOutputBaseDir] = useState<string>('C:\\Users\\Music\\FLAC');
-  const [pathPattern, setPathPattern] = useState<string>('%ALBUMARTIST%\\%ALBUM%\\%TRACK% - %TITLE%');
-  const [optAccurateRip, setOptAccurateRip] = useState<boolean>(true);
-  const [optAutoEject, setOptAutoEject] = useState<boolean>(true);
-  const [optWriteCue, setOptWriteCue] = useState<boolean>(true);
-  const [optFolderJpg, setOptFolderJpg] = useState<boolean>(true);
-  const [optCoverMaxDim, setOptCoverMaxDim] = useState<number>(1000);
-  const [optExistingPolicy, setOptExistingPolicy] = useState<'skip' | 'overwrite'>('skip');
-  const [optReadOffsetOverride, setOptReadOffsetOverride] = useState<string>('');
-  const [optSortScript, setOptSortScript] = useState<'hiragana' | 'katakana'>('hiragana');
-  const [optSortUseWiki, setOptSortUseWiki] = useState<boolean>(true);
+  const [codecId, setCodecId] = useState<string>(
+    typeof initCfg.codecId === 'string' && initCfg.codecId ? initCfg.codecId : 'flac'
+  );
+  const [threads, setThreads] = useState<number>(
+    typeof initCfg.threads === 'number' && initCfg.threads > 0 ? initCfg.threads : 8
+  );
+  const [outputBaseDir, setOutputBaseDir] = useState<string>(
+    typeof initCfg.outputBaseDir === 'string' && initCfg.outputBaseDir ? initCfg.outputBaseDir : 'C:\\Users\\Music\\FLAC'
+  );
+  const [pathPattern, setPathPattern] = useState<string>(
+    typeof initCfg.pathPattern === 'string' && initCfg.pathPattern
+      ? initCfg.pathPattern
+      : '%ALBUMARTIST%\\%ALBUM%\\%TRACK% - %TITLE%'
+  );
+  const [optAccurateRip, setOptAccurateRip] = useState<boolean>(
+    typeof initCfg.optAccurateRip === 'boolean' ? initCfg.optAccurateRip : true
+  );
+  const [optAutoEject, setOptAutoEject] = useState<boolean>(
+    typeof initCfg.optAutoEject === 'boolean' ? initCfg.optAutoEject : true
+  );
+  const [optWriteCue, setOptWriteCue] = useState<boolean>(
+    typeof initCfg.optWriteCue === 'boolean' ? initCfg.optWriteCue : true
+  );
+  const [optFolderJpg, setOptFolderJpg] = useState<boolean>(
+    typeof initCfg.optFolderJpg === 'boolean' ? initCfg.optFolderJpg : true
+  );
+  const [optCoverMaxDim, setOptCoverMaxDim] = useState<number>(
+    typeof initCfg.optCoverMaxDim === 'number' ? initCfg.optCoverMaxDim : 1000
+  );
+  const [optExistingPolicy, setOptExistingPolicy] = useState<'skip' | 'overwrite'>(
+    initCfg.optExistingPolicy === 'overwrite' ? 'overwrite' : 'skip'
+  );
+  const [optReadOffsetOverride, setOptReadOffsetOverride] = useState<string>(
+    typeof initCfg.optReadOffsetOverride === 'string' ? initCfg.optReadOffsetOverride : ''
+  );
+  const [optSortScript, setOptSortScript] = useState<'hiragana' | 'katakana'>(
+    initCfg.optSortScript === 'katakana' ? 'katakana' : 'hiragana'
+  );
+  const [optSortUseWiki, setOptSortUseWiki] = useState<boolean>(
+    typeof initCfg.optSortUseWiki === 'boolean' ? initCfg.optSortUseWiki : true
+  );
   const [sortGenerating, setSortGenerating] = useState<boolean>(false);
 
-  // Column visibility picker
-  const [visibleCols, setVisibleCols] = useState<Record<OptionalColKey, boolean>>(DEFAULT_VISIBLE_COLS);
+  // Column visibility picker (persisted!)
+  const [visibleCols, setVisibleCols] = useState<Record<OptionalColKey, boolean>>(() =>
+    mergeVisibleCols(initCfg.visibleCols)
+  );
   const [colMenuOpen, setColMenuOpen] = useState(false);
 
   // Spreadsheet selection & editing
@@ -291,6 +354,7 @@ export default function App() {
 
   // Modals & Drawers
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [driveModalOpen, setDriveModalOpen] = useState(false);
   const [logModalOpen, setLogModalOpen] = useState(false);
   const [searchModalOpen, setSearchModalOpen] = useState(false);
   const [manualQuery, setManualQuery] = useState('');
@@ -310,7 +374,7 @@ export default function App() {
   const [fnFormat, setFnFormat] = useState('%TRACK% - %TITLE%');
 
   // Software Version & Auto-Updater state
-  const [appVersion, setAppVersion] = useState<string>('0.5.0');
+  const [appVersion, setAppVersion] = useState<string>('0.6.0');
   const [updaterConfig, setUpdaterConfig] = useState<UpdaterConfigStatus>({
     hasToken: false,
     repo: 'masazero/discsheet',
@@ -756,24 +820,63 @@ export default function App() {
     [applyCandidate, showToast]
   );
 
-  // Refresh optical drives & encoders on startup
+  // Refresh optical drives, encoders & persisted settings on startup
   const refreshEnvironment = useCallback(async () => {
     setCdPhase('detecting_drives');
     setStatusMsg('光学ドライブとエンコーダを確認中...');
     try {
-      const [musicDir, encDir, encList, drvList] = await Promise.all([
+      const [saved, musicDir, encDir, encList, drvList] = await Promise.all([
+        loadAppSettings(),
         getDefaultMusicDir(),
         getEncodersDir(),
         listEncoders(),
         listOpticalDrives(),
       ]);
-      setOutputBaseDir(musicDir);
+
+      let savedOutputDir = '';
+      let savedCodecId = '';
+      if (saved) {
+        if (saved.theme === 'light' || saved.theme === 'dark') setTheme(saved.theme);
+        if (saved.visibleCols) setVisibleCols(mergeVisibleCols(saved.visibleCols));
+        if (saved.steId3Version === 'id3v23' || saved.steId3Version === 'id3v24' || saved.steId3Version === 'keep') {
+          setSteId3Version(saved.steId3Version);
+        }
+        if (typeof saved.codecId === 'string' && saved.codecId) savedCodecId = saved.codecId;
+        if (typeof saved.threads === 'number' && saved.threads > 0) setThreads(saved.threads);
+        if (typeof saved.outputBaseDir === 'string' && saved.outputBaseDir.trim()) {
+          savedOutputDir = saved.outputBaseDir;
+          setOutputBaseDir(saved.outputBaseDir);
+        }
+        if (typeof saved.pathPattern === 'string' && saved.pathPattern.trim()) setPathPattern(saved.pathPattern);
+        if (typeof saved.optAccurateRip === 'boolean') setOptAccurateRip(saved.optAccurateRip);
+        if (typeof saved.optAutoEject === 'boolean') setOptAutoEject(saved.optAutoEject);
+        if (typeof saved.optWriteCue === 'boolean') setOptWriteCue(saved.optWriteCue);
+        if (typeof saved.optFolderJpg === 'boolean') setOptFolderJpg(saved.optFolderJpg);
+        if (typeof saved.optCoverMaxDim === 'number') setOptCoverMaxDim(saved.optCoverMaxDim);
+        if (saved.optExistingPolicy === 'skip' || saved.optExistingPolicy === 'overwrite') {
+          setOptExistingPolicy(saved.optExistingPolicy);
+        }
+        if (typeof saved.optReadOffsetOverride === 'string') setOptReadOffsetOverride(saved.optReadOffsetOverride);
+        if (saved.optSortScript === 'hiragana' || saved.optSortScript === 'katakana') {
+          setOptSortScript(saved.optSortScript);
+        }
+        if (typeof saved.optSortUseWiki === 'boolean') setOptSortUseWiki(saved.optSortUseWiki);
+        if (typeof saved.playAutoNext === 'boolean') setPlayAutoNext(saved.playAutoNext);
+        if (typeof saved.playVol === 'number' && saved.playVol >= 0 && saved.playVol <= 1) setPlayVol(saved.playVol);
+      }
+
+      if (!savedOutputDir) {
+        setOutputBaseDir(musicDir);
+      }
       setEncodersDir(encDir);
       setEncoders(encList);
       setDrives(drvList);
 
-      const firstAvail = encList.find((e) => e.available);
+      const preferredCodec = savedCodecId ? encList.find((e) => e.id === savedCodecId && e.available) : undefined;
+      const firstAvail = preferredCodec || encList.find((e) => e.available);
       if (firstAvail) setCodecId(firstAvail.id);
+
+      settingsLoadedRef.current = true;
 
       const withCd = drvList.find((d) => d.hasAudioCd) || drvList[0];
       if (withCd) {
@@ -791,6 +894,7 @@ export default function App() {
         setStatusMsg('光学ドライブが検出されませんでした');
       }
     } catch (err) {
+      settingsLoadedRef.current = true;
       setCdPhase('error');
       setStatusMsg(String(err));
     }
@@ -799,6 +903,53 @@ export default function App() {
   useEffect(() => {
     refreshEnvironment();
   }, [refreshEnvironment]);
+
+  // Auto-save all user preferences (including visible tag columns!) to %APPDATA%\DiscSheet\settings.json & localStorage
+  useEffect(() => {
+    if (!settingsLoadedRef.current) return;
+    const timer = window.setTimeout(() => {
+      saveAppSettings({
+        theme,
+        visibleCols,
+        steId3Version,
+        codecId,
+        threads,
+        outputBaseDir,
+        pathPattern,
+        optAccurateRip,
+        optAutoEject,
+        optWriteCue,
+        optFolderJpg,
+        optCoverMaxDim,
+        optExistingPolicy,
+        optReadOffsetOverride,
+        optSortScript,
+        optSortUseWiki,
+        playAutoNext,
+        playVol,
+      });
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [
+    theme,
+    visibleCols,
+    steId3Version,
+    codecId,
+    threads,
+    outputBaseDir,
+    pathPattern,
+    optAccurateRip,
+    optAutoEject,
+    optWriteCue,
+    optFolderJpg,
+    optCoverMaxDim,
+    optExistingPolicy,
+    optReadOffsetOverride,
+    optSortScript,
+    optSortUseWiki,
+    playAutoNext,
+    playVol,
+  ]);
 
   // Software version & GitHub Releases auto-update handlers
   const runUpdateCheck = useCallback(
@@ -2105,7 +2256,7 @@ export default function App() {
                 ) : (
                   drives.map((d) => (
                     <option key={d.letter} value={d.letter}>
-                      {d.letter}\ {d.label} {d.hasAudioCd ? `(${d.trackCount}曲)` : '(空)'}
+                      {d.letter}\ {d.label}{d.firmware ? ` [FW ${d.firmware}]` : ''} {d.hasAudioCd ? `(${d.trackCount}曲)` : '(空)'}
                     </option>
                   ))
                 )}
@@ -2117,6 +2268,14 @@ export default function App() {
               >
                 {cdLoading && <span className="ds-spinner" />}
                 <span>{cdLoading ? '取得中...' : '再読込'}</span>
+              </button>
+              <button
+                className="ds-btn text-xs hidden md:inline-flex"
+                disabled={!activeDriveObj}
+                onClick={() => setDriveModalOpen(true)}
+                title="光学ドライブの詳細ハードウェア情報（ファームウェア・キャッシュ・最大速度・C2/Accurate Stream・Offset）を表示"
+              >
+                <span>ドライブ詳細</span>
               </button>
               <button
                 className="ds-btn text-xs hidden lg:inline-flex"
@@ -3482,22 +3641,38 @@ export default function App() {
         style={{ background: 'var(--mica-bar)', borderColor: 'var(--hairline)', color: 'var(--ink-secondary)' }}
       >
         <div className="flex items-center gap-3 min-w-0 truncate">
-          <span className="inline-flex items-center gap-1.5 shrink-0">
-            <span className="w-1.5 h-1.5 rounded-full" style={{ background: mode === 'ste' && steDirtyStats.dirtyRows > 0 ? 'var(--retry)' : 'var(--accurate)' }} />
-            <span>
-              {mode === 'cd'
-                ? activeDriveObj
+          {mode === 'cd' ? (
+            <button
+              className="inline-flex items-center gap-1.5 shrink-0 cursor-pointer hover:underline bg-transparent border-0 p-0 text-inherit"
+              disabled={!activeDriveObj}
+              onClick={() => activeDriveObj && setDriveModalOpen(true)}
+              title="クリックで光学ドライブのハードウェア詳細（FW・キャッシュ・速度・C2・Accurate Stream・Read Offset）を表示"
+            >
+              <span className="w-1.5 h-1.5 rounded-full" style={{ background: 'var(--accurate)' }} />
+              <span>
+                {activeDriveObj
                   ? `AR v2 · Offset ${
                       optReadOffsetOverride.trim() !== ''
                         ? `${Number(optReadOffsetOverride) >= 0 ? '+' : ''}${optReadOffsetOverride}手動`
                         : `${activeDriveObj.readOffset >= 0 ? '+' : ''}${activeDriveObj.readOffset}${activeDriveObj.offsetVerified ? '自動' : '既定'}`
+                    }${activeDriveObj.firmware ? ` · FW ${activeDriveObj.firmware}` : ''}${
+                      activeDriveObj.busType ? ` · ${activeDriveObj.busType}` : ''
+                    }${activeDriveObj.c2Pointers ? ' · C2' : ''}${
+                      activeDriveObj.accurateStream ? ' · AS' : ''
                     }`
-                  : 'AR v2 待機'
-                : steDirtyStats.dirtyRows > 0
-                ? `未保存 ${steDirtyStats.dirtyRows}ファイル`
-                : '実ファイル同期済'}
+                  : 'AR v2 待機'}
+              </span>
+            </button>
+          ) : (
+            <span className="inline-flex items-center gap-1.5 shrink-0">
+              <span className="w-1.5 h-1.5 rounded-full" style={{ background: steDirtyStats.dirtyRows > 0 ? 'var(--retry)' : 'var(--accurate)' }} />
+              <span>
+                {steDirtyStats.dirtyRows > 0
+                  ? `未保存 ${steDirtyStats.dirtyRows}ファイル`
+                  : '実ファイル同期済'}
+              </span>
             </span>
-          </span>
+          )}
           <span className="hidden sm:inline" style={{ color: 'var(--hairline-strong)' }}>|</span>
           <span className="inline-flex items-center gap-1.5 min-w-0 truncate">
             {((mode === 'cd' && (cdLoading || coverFetching)) || steSaving || steVerifying || previewLoadingId !== null) && (
@@ -4064,6 +4239,196 @@ export default function App() {
             <div className="px-4 py-2.5 border-t flex justify-end gap-2" style={{ borderColor: 'var(--hairline)' }}>
               <button className="ds-btn ds-btn-subtle" onClick={() => { navigator.clipboard?.writeText(lastLogText); showToast('ログをコピーしました'); }}>コピー</button>
               <button className="ds-btn ds-btn-primary h-8 text-xs" onClick={() => setLogModalOpen(false)}>閉じる</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* OPTICAL DRIVE HARDWARE DETAILS MODAL */}
+      {driveModalOpen && activeDriveObj && (
+        <div className="fixed inset-0 z-40 flex items-center justify-center p-4" style={{ background: 'rgba(0,0,0,0.56)' }}>
+          <div className="w-full max-w-xl rounded-lg border overflow-hidden" style={{ background: 'var(--deck)', borderColor: 'var(--hairline-strong)', boxShadow: 'var(--panel-shadow)' }}>
+            <div className="h-11 flex items-center justify-between px-4 border-b" style={{ borderColor: 'var(--hairline)' }}>
+              <span className="text-[13px] font-semibold">光学ドライブ詳細情報 ({activeDriveObj.letter}\)</span>
+              <button className="ds-btn px-2" onClick={() => setDriveModalOpen(false)}>✕</button>
+            </div>
+            <div className="p-4 space-y-3 text-[12px] max-h-[75vh] overflow-y-auto">
+              {/* Header Identity Card */}
+              <div className="p-3 rounded-md border space-y-1" style={{ background: 'var(--tray-inset)', borderColor: 'var(--hairline)' }}>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-semibold text-[13.5px]">{activeDriveObj.label}</span>
+                  {activeDriveObj.firmware && (
+                    <span className="text-[11px] ds-mono px-2 py-0.5 rounded" style={{ background: 'var(--laser-soft)', color: 'var(--laser)' }}>
+                      FW {activeDriveObj.firmware}
+                    </span>
+                  )}
+                </div>
+                <div className="text-[11px] ds-mono flex flex-wrap gap-x-3 gap-y-0.5" style={{ color: 'var(--ink-secondary)' }}>
+                  <span>ドライブ: {activeDriveObj.letter}\</span>
+                  {activeDriveObj.vendor && <span>メーカー: {activeDriveObj.vendor}</span>}
+                  {activeDriveObj.product && <span>型番: {activeDriveObj.product}</span>}
+                  {activeDriveObj.serialNumber && <span>S/N: {activeDriveObj.serialNumber}</span>}
+                </div>
+              </div>
+
+              {/* Hardware Specs Grid */}
+              <div className="grid grid-cols-2 gap-2 ds-mono text-[11.5px]">
+                <div className="p-2 rounded border" style={{ background: 'var(--tray-inset)', borderColor: 'var(--hairline)' }}>
+                  <div className="text-[10px]" style={{ color: 'var(--ink-tertiary)' }}>接続インターフェース</div>
+                  <div className="font-semibold mt-0.5">{activeDriveObj.busType || '取得不可'}</div>
+                </div>
+                <div className="p-2 rounded border" style={{ background: 'var(--tray-inset)', borderColor: 'var(--hairline)' }}>
+                  <div className="text-[10px]" style={{ color: 'var(--ink-tertiary)' }}>ローディング方式</div>
+                  <div className="font-semibold mt-0.5">{activeDriveObj.loadingMechanism || '取得不可'}</div>
+                </div>
+                <div className="p-2 rounded border" style={{ background: 'var(--tray-inset)', borderColor: 'var(--hairline)' }}>
+                  <div className="text-[10px]" style={{ color: 'var(--ink-tertiary)' }}>内蔵キャッシュバッファ</div>
+                  <div className="font-semibold mt-0.5">
+                    {activeDriveObj.bufferKb && activeDriveObj.bufferKb > 0
+                      ? `${activeDriveObj.bufferKb.toLocaleString()} KB`
+                      : '取得不可'}
+                  </div>
+                </div>
+                <div className="p-2 rounded border" style={{ background: 'var(--tray-inset)', borderColor: 'var(--hairline)' }}>
+                  <div className="text-[10px]" style={{ color: 'var(--ink-tertiary)' }}>最大読込速度 (CD)</div>
+                  <div className="font-semibold mt-0.5">
+                    {activeDriveObj.maxReadSpeedX && activeDriveObj.maxReadSpeedX > 0
+                      ? `${activeDriveObj.maxReadSpeedX}x (${activeDriveObj.maxReadSpeedKbps?.toLocaleString()} KB/s)`
+                      : '取得不可'}
+                  </div>
+                </div>
+                <div className="p-2 rounded border" style={{ background: 'var(--tray-inset)', borderColor: 'var(--hairline)' }}>
+                  <div className="text-[10px]" style={{ color: 'var(--ink-tertiary)' }}>挿入中のメディア</div>
+                  <div className="font-semibold mt-0.5" style={{ color: activeDriveObj.hasAudioCd ? 'var(--accurate)' : 'var(--ink-primary)' }}>
+                    {activeDriveObj.currentMedia || (activeDriveObj.hasAudioCd ? '音楽CD' : 'メディア未挿入')}
+                    {activeDriveObj.hasAudioCd ? ` (${activeDriveObj.trackCount}曲)` : ''}
+                  </div>
+                </div>
+                <div className="p-2 rounded border" style={{ background: 'var(--tray-inset)', borderColor: 'var(--hairline)' }}>
+                  <div className="text-[10px]" style={{ color: 'var(--ink-tertiary)' }}>AccurateRip Read Offset</div>
+                  <div className="font-semibold mt-0.5 flex items-center justify-between gap-1">
+                    <span style={{ color: optReadOffsetOverride.trim() !== '' || activeDriveObj.offsetVerified ? 'var(--accurate)' : 'var(--retry)' }}>
+                      {optReadOffsetOverride.trim() !== ''
+                        ? `${Number(optReadOffsetOverride) >= 0 ? '+' : ''}${optReadOffsetOverride} samples (手動)`
+                        : `${activeDriveObj.readOffset >= 0 ? '+' : ''}${activeDriveObj.readOffset} samples (${activeDriveObj.offsetVerified ? 'DB登録済' : '未登録/既定'})`}
+                    </span>
+                  </div>
+                </div>
+              </div>
+
+              {/* CD-DA Extraction Capabilities (SCSI Mode Page 0x2A) */}
+              <div className="p-2.5 rounded-md border space-y-2" style={{ background: 'var(--tray-inset)', borderColor: 'var(--hairline)' }}>
+                <div className="text-[11px] font-semibold" style={{ color: 'var(--ink-tertiary)' }}>
+                  CD-DA 抽出・精度機能 (SCSI MMC Mode Page 0x2A)
+                </div>
+                <div className="grid grid-cols-2 sm:grid-cols-3 gap-1.5 ds-mono text-[11px]">
+                  {[
+                    { label: 'Accurate Stream', val: activeDriveObj.accurateStream, tip: 'CDDA 読込時にジッタ補正なしで正確なストリーム位置を維持できる機能' },
+                    { label: 'C2 エラーポインタ', val: activeDriveObj.c2Pointers, tip: 'ドライブ側で読み取りエラー箇所をハードウェア検出して通知する機能' },
+                    { label: 'CD-DA デジタル抽出', val: activeDriveObj.cddaSupported, tip: 'オーディオCDのデジタルPCM読み出しコマンド対応' },
+                    { label: 'R-W サブチャンネル', val: activeDriveObj.rwSubchannel, tip: 'CD-Text やサブコード情報の読み出し対応' },
+                    { label: 'ISRC 読取', val: activeDriveObj.isrcSupported, tip: 'トラック固有の国際標準レコーディングコード読取対応' },
+                    { label: 'UPC / MCN 読取', val: activeDriveObj.upcSupported, tip: 'ディスクのメディアカタログ番号読取対応' },
+                  ].map((cap) => {
+                    const text = cap.val === true ? '対応 ✓' : cap.val === false ? '非対応' : '未取得';
+                    const tone =
+                      cap.val === true
+                        ? { bg: 'var(--accurate-soft)', fg: 'var(--accurate)' }
+                        : cap.val === false
+                        ? { bg: 'var(--hairline)', fg: 'var(--ink-muted)' }
+                        : { bg: 'var(--hairline-soft)', fg: 'var(--ink-tertiary)' };
+                    return (
+                      <div
+                        key={cap.label}
+                        className="px-2 py-1.5 rounded border flex items-center justify-between gap-1"
+                        style={{ background: 'var(--deck)', borderColor: 'var(--hairline)' }}
+                        title={cap.tip}
+                      >
+                        <span className="truncate">{cap.label}</span>
+                        <span className="px-1.5 py-0.5 rounded text-[10px] shrink-0" style={{ background: tone.bg, color: tone.fg }}>
+                          {text}
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Supported Media Profiles */}
+              {activeDriveObj.supportedMedia && activeDriveObj.supportedMedia.length > 0 && (
+                <div className="p-2.5 rounded-md border space-y-1.5" style={{ background: 'var(--tray-inset)', borderColor: 'var(--hairline)' }}>
+                  <div className="text-[11px] font-semibold" style={{ color: 'var(--ink-tertiary)' }}>
+                    対応メディアプロファイル
+                  </div>
+                  <div className="flex flex-wrap gap-1.5 ds-mono text-[10.5px]">
+                    {activeDriveObj.supportedMedia.map((m) => (
+                      <span
+                        key={m}
+                        className="px-2 py-0.5 rounded border"
+                        style={{ background: 'var(--deck)', borderColor: 'var(--hairline)', color: 'var(--ink-secondary)' }}
+                      >
+                        {m}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {toc && (
+                <div className="p-2.5 rounded-md border space-y-1 ds-mono text-[11px]" style={{ background: 'var(--tray-inset)', borderColor: 'var(--hairline)', color: 'var(--ink-secondary)' }}>
+                  <div className="text-[10.5px] font-semibold" style={{ color: 'var(--ink-tertiary)' }}>挿入中ディスク識別子</div>
+                  <div className="flex flex-wrap gap-x-4 gap-y-0.5">
+                    <span>CDDB ID: {toc.cddbDiscId}</span>
+                    <span>MB DiscID: {toc.mbDiscId}</span>
+                    <span>Leadout LBA: {toc.leadoutLba}</span>
+                  </div>
+                </div>
+              )}
+            </div>
+            <div className="px-4 py-2.5 border-t flex flex-wrap items-center justify-between gap-2" style={{ borderColor: 'var(--hairline)' }}>
+              <button
+                className="ds-btn ds-btn-subtle text-xs"
+                onClick={() => {
+                  setDriveModalOpen(false);
+                  setSettingsOpen(true);
+                }}
+              >
+                Read Offset を手動設定...
+              </button>
+              <div className="flex items-center gap-2">
+                <button
+                  className="ds-btn ds-btn-subtle text-xs"
+                  onClick={() => {
+                    const lines = [
+                      `Drive: ${activeDriveObj.letter}\\ ${activeDriveObj.label}`,
+                      `Vendor: ${activeDriveObj.vendor || '-'} | Product: ${activeDriveObj.product || '-'} | Firmware: ${activeDriveObj.firmware || '-'}`,
+                      `Bus: ${activeDriveObj.busType || '-'} | Mechanism: ${activeDriveObj.loadingMechanism || '-'} | Buffer: ${activeDriveObj.bufferKb || 0} KB`,
+                      `Max Read Speed: ${activeDriveObj.maxReadSpeedX || 0}x (${activeDriveObj.maxReadSpeedKbps || 0} KB/s)`,
+                      `AccurateRip Offset: ${activeDriveObj.readOffset >= 0 ? '+' : ''}${activeDriveObj.readOffset} (${activeDriveObj.offsetVerified ? 'DB Verified' : 'Default'})`,
+                      `Features: AccurateStream=${activeDriveObj.accurateStream}, C2=${activeDriveObj.c2Pointers}, CD-DA=${activeDriveObj.cddaSupported}, R-W=${activeDriveObj.rwSubchannel}, ISRC=${activeDriveObj.isrcSupported}, UPC=${activeDriveObj.upcSupported}`,
+                      `Current Media: ${activeDriveObj.currentMedia || '-'}`,
+                      `Supported Media: ${(activeDriveObj.supportedMedia || []).join(', ') || '-'}`,
+                    ];
+                    navigator.clipboard?.writeText(lines.join('\n'));
+                    showToast('ドライブ詳細情報をコピーしました', 'accurate');
+                  }}
+                >
+                  情報をコピー
+                </button>
+                <button
+                  className="ds-btn ds-btn-subtle text-xs"
+                  onClick={async () => {
+                    const updated = await listOpticalDrives();
+                    setDrives(updated);
+                    showToast('ドライブ情報を再取得しました', 'accurate');
+                  }}
+                >
+                  再取得
+                </button>
+                <button className="ds-btn ds-btn-primary h-8 text-xs" onClick={() => setDriveModalOpen(false)}>
+                  閉じる
+                </button>
+              </div>
             </div>
           </div>
         </div>

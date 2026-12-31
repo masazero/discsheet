@@ -96,9 +96,11 @@ pub fn format_duration_sec(sec: u32) -> String {
 #[cfg(windows)]
 mod platform {
     use super::*;
-    use std::ffi::OsStr;
+    use std::ffi::{c_void, OsStr};
     use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Foundation::{CloseHandle, GENERIC_READ, HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
+    };
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, GetDriveTypeW, GetLogicalDriveStringsW, FILE_SHARE_READ, FILE_SHARE_WRITE,
         OPEN_EXISTING,
@@ -111,6 +113,8 @@ mod platform {
     const DRIVE_CDROM_TYPE: u32 = 5;
     const IOCTL_CDROM_READ_TOC: u32 = 0x00024000;
     const IOCTL_CDROM_RAW_READ: u32 = 0x0002403E;
+    const IOCTL_SCSI_PASS_THROUGH_DIRECT: u32 = 0x0004D014;
+    const SCSI_IOCTL_DATA_IN: u8 = 1;
 
     #[repr(C)]
     #[derive(Copy, Clone, Default)]
@@ -144,18 +148,67 @@ mod platform {
         additional_parameters: [u8; 1],
     }
 
+    #[repr(C)]
+    struct ScsiPassThroughDirect {
+        length: u16,
+        scsi_status: u8,
+        path_id: u8,
+        target_id: u8,
+        lun: u8,
+        cdb_length: u8,
+        sense_info_length: u8,
+        data_in: u8,
+        data_transfer_length: u32,
+        time_out_value: u32,
+        data_buffer: *mut c_void,
+        sense_info_offset: u32,
+        cdb: [u8; 16],
+    }
+
+    #[repr(C)]
+    struct ScsiPassThroughDirectWithSense {
+        sptd: ScsiPassThroughDirect,
+        sense: [u8; 32],
+    }
+
+    #[derive(Default)]
+    struct StorageDescriptorInfo {
+        vendor: String,
+        product: String,
+        firmware: String,
+        serial_number: String,
+        bus_type: String,
+    }
+
+    #[derive(Default)]
+    struct ScsiCapabilitiesInfo {
+        loading_mechanism: String,
+        buffer_kb: u32,
+        max_read_speed_kbps: u32,
+        max_read_speed_x: u32,
+        current_read_speed_x: u32,
+        cdda_supported: Option<bool>,
+        accurate_stream: Option<bool>,
+        c2_pointers: Option<bool>,
+        rw_subchannel: Option<bool>,
+        isrc_supported: Option<bool>,
+        upc_supported: Option<bool>,
+        current_media: String,
+        supported_media: Vec<String>,
+    }
+
     fn to_wide_null(s: &str) -> Vec<u16> {
         OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
     }
 
-    fn open_drive_handle(drive_letter: &str) -> Result<HANDLE, String> {
+    fn open_drive_handle_access(drive_letter: &str, access: u32) -> Result<HANDLE, String> {
         let letter = drive_letter.trim_end_matches('\\').trim_end_matches(':');
         let path = format!("\\\\.\\{}:", letter);
         let wide = to_wide_null(&path);
         let handle = unsafe {
             CreateFileW(
                 wide.as_ptr(),
-                GENERIC_READ,
+                access,
                 FILE_SHARE_READ | FILE_SHARE_WRITE,
                 std::ptr::null(),
                 OPEN_EXISTING,
@@ -170,13 +223,46 @@ mod platform {
         }
     }
 
-    fn query_drive_model(handle: HANDLE, fallback: &str) -> String {
+    fn open_drive_handle(drive_letter: &str) -> Result<HANDLE, String> {
+        open_drive_handle_access(drive_letter, GENERIC_READ)
+    }
+
+    fn open_drive_handle_rw_or_r(drive_letter: &str) -> Result<HANDLE, String> {
+        open_drive_handle_access(drive_letter, GENERIC_READ | GENERIC_WRITE)
+            .or_else(|_| open_drive_handle_access(drive_letter, GENERIC_READ))
+    }
+
+    fn bus_type_name(code: u32) -> String {
+        match code {
+            1 => "SCSI",
+            2 => "ATAPI",
+            3 => "ATA",
+            4 => "IEEE 1394",
+            5 => "SSA",
+            6 => "Fibre Channel",
+            7 => "USB",
+            8 => "RAID",
+            9 => "iSCSI",
+            10 => "SAS",
+            11 => "SATA",
+            12 => "SD",
+            13 => "MMC",
+            14 => "Virtual",
+            15 => "File-Backed Virtual",
+            17 => "NVMe",
+            _ => "",
+        }
+        .to_string()
+    }
+
+    fn query_storage_descriptor(handle: HANDLE) -> StorageDescriptorInfo {
+        let mut info = StorageDescriptorInfo::default();
         let query = StoragePropertyQuery {
             property_id: 0, // StorageDeviceProperty
             query_type: 0,  // PropertyStandardQuery
             additional_parameters: [0],
         };
-        let mut out_buf = vec![0u8; 512];
+        let mut out_buf = vec![0u8; 1024];
         let mut bytes_returned: u32 = 0;
         let ok = unsafe {
             DeviceIoControl(
@@ -191,10 +277,13 @@ mod platform {
             )
         };
         if ok == 0 || bytes_returned < 32 {
-            return fallback.to_string();
+            return info;
         }
         let vendor_off = u32::from_le_bytes(out_buf[12..16].try_into().unwrap_or([0; 4])) as usize;
         let product_off = u32::from_le_bytes(out_buf[16..20].try_into().unwrap_or([0; 4])) as usize;
+        let rev_off = u32::from_le_bytes(out_buf[20..24].try_into().unwrap_or([0; 4])) as usize;
+        let serial_off = u32::from_le_bytes(out_buf[24..28].try_into().unwrap_or([0; 4])) as usize;
+        let bus_code = u32::from_le_bytes(out_buf[28..32].try_into().unwrap_or([0; 4]));
 
         let read_cstr = |off: usize| -> String {
             if off == 0 || off >= out_buf.len() {
@@ -205,17 +294,204 @@ mod platform {
                 .position(|&b| b == 0)
                 .map(|p| off + p)
                 .unwrap_or(out_buf.len());
-            String::from_utf8_lossy(&out_buf[off..end]).trim().to_string()
+            String::from_utf8_lossy(&out_buf[off..end])
+                .chars()
+                .filter(|c| !c.is_control())
+                .collect::<String>()
+                .trim()
+                .to_string()
         };
 
-        let vendor = read_cstr(vendor_off);
-        let product = read_cstr(product_off);
-        let combined = format!("{} {}", vendor, product).trim().to_string();
+        info.vendor = read_cstr(vendor_off);
+        info.product = read_cstr(product_off);
+        info.firmware = read_cstr(rev_off);
+        info.serial_number = read_cstr(serial_off);
+        info.bus_type = bus_type_name(bus_code);
+        info
+    }
+
+    fn query_drive_model(handle: HANDLE, fallback: &str) -> String {
+        let d = query_storage_descriptor(handle);
+        let combined = format!("{} {}", d.vendor, d.product).trim().to_string();
         if combined.is_empty() {
             fallback.to_string()
         } else {
             combined
         }
+    }
+
+    fn scsi_read_cmd(handle: HANDLE, cdb: &[u8], data_buf: &mut [u8]) -> bool {
+        if cdb.len() > 16 || data_buf.is_empty() {
+            return false;
+        }
+        let mut cdb_arr = [0u8; 16];
+        cdb_arr[..cdb.len()].copy_from_slice(cdb);
+
+        let mut req = ScsiPassThroughDirectWithSense {
+            sptd: ScsiPassThroughDirect {
+                length: std::mem::size_of::<ScsiPassThroughDirect>() as u16,
+                scsi_status: 0,
+                path_id: 0,
+                target_id: 0,
+                lun: 0,
+                cdb_length: cdb.len() as u8,
+                sense_info_length: 32,
+                data_in: SCSI_IOCTL_DATA_IN,
+                data_transfer_length: data_buf.len() as u32,
+                time_out_value: 5,
+                data_buffer: data_buf.as_mut_ptr() as *mut c_void,
+                sense_info_offset: std::mem::size_of::<ScsiPassThroughDirect>() as u32,
+                cdb: cdb_arr,
+            },
+            sense: [0u8; 32],
+        };
+
+        let mut bytes_returned: u32 = 0;
+        let ok = unsafe {
+            DeviceIoControl(
+                handle,
+                IOCTL_SCSI_PASS_THROUGH_DIRECT,
+                &mut req as *mut _ as *mut _,
+                std::mem::size_of::<ScsiPassThroughDirectWithSense>() as u32,
+                &mut req as *mut _ as *mut _,
+                std::mem::size_of::<ScsiPassThroughDirectWithSense>() as u32,
+                &mut bytes_returned,
+                std::ptr::null_mut(),
+            )
+        };
+        ok != 0 && req.sptd.scsi_status == 0
+    }
+
+    fn mmc_profile_name(profile: u16) -> Option<&'static str> {
+        match profile {
+            0x0008 => Some("CD-ROM"),
+            0x0009 => Some("CD-R"),
+            0x000A => Some("CD-RW"),
+            0x0010 => Some("DVD-ROM"),
+            0x0011 => Some("DVD-R"),
+            0x0012 => Some("DVD-RAM"),
+            0x0013 | 0x0014 => Some("DVD-RW"),
+            0x0015 | 0x0016 => Some("DVD-R DL"),
+            0x001A => Some("DVD+RW"),
+            0x001B => Some("DVD+R"),
+            0x002B => Some("DVD+R DL"),
+            0x0040 => Some("BD-ROM"),
+            0x0041 | 0x0042 => Some("BD-R"),
+            0x0043 => Some("BD-RE"),
+            _ => None,
+        }
+    }
+
+    fn query_scsi_capabilities(handle: HANDLE, has_audio_cd: bool) -> ScsiCapabilitiesInfo {
+        let mut caps = ScsiCapabilitiesInfo::default();
+        let mut media_list: Vec<String> = Vec::new();
+        let mut push_media = |label: &str| {
+            if !media_list.iter().any(|m| m == label) {
+                media_list.push(label.to_string());
+            }
+        };
+
+        // 1. SCSI MODE SENSE (10) — Page 0x2A (MM Capabilities & Mechanical Status)
+        let mut page_buf = [0u8; 128];
+        let cdb_mode_sense = [0x5A, 0x00, 0x2A, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0x00];
+        if scsi_read_cmd(handle, &cdb_mode_sense, &mut page_buf) {
+            let bd_len = u16::from_be_bytes([page_buf[6], page_buf[7]]) as usize;
+            let off = 8 + bd_len;
+            if off + 16 <= page_buf.len() && (page_buf[off] & 0x3F) == 0x2A {
+                let page = &page_buf[off..];
+                let r_caps = page[2];
+                let w_caps = page[3];
+                let cdda_flags = page[5];
+                let mech_flags = page[6];
+
+                if (r_caps & 0x01) != 0 || (w_caps & 0x01) != 0 {
+                    push_media("CD-R");
+                }
+                if (r_caps & 0x02) != 0 || (w_caps & 0x02) != 0 {
+                    push_media("CD-RW");
+                }
+                if (r_caps & 0x08) != 0 {
+                    push_media("DVD-ROM");
+                }
+                if (r_caps & 0x10) != 0 || (w_caps & 0x10) != 0 {
+                    push_media("DVD-R");
+                }
+                if (r_caps & 0x20) != 0 || (w_caps & 0x20) != 0 {
+                    push_media("DVD-RAM");
+                }
+
+                caps.cdda_supported = Some((cdda_flags & 0x01) != 0);
+                caps.accurate_stream = Some((cdda_flags & 0x02) != 0);
+                caps.rw_subchannel = Some((cdda_flags & 0x04) != 0);
+                caps.c2_pointers = Some((cdda_flags & 0x10) != 0);
+                caps.upc_supported = Some((cdda_flags & 0x40) != 0);
+                caps.isrc_supported = Some((cdda_flags & 0x80) != 0);
+
+                caps.loading_mechanism = match (mech_flags >> 5) & 0x07 {
+                    0 => "キャディ式",
+                    1 => "トレイ式",
+                    2 => "ポップアップ式 (スリム)",
+                    4 => "チェンジャー式",
+                    5 => "スロットイン式",
+                    _ => "",
+                }
+                .to_string();
+
+                let max_kbps = u16::from_be_bytes([page[8], page[9]]) as u32;
+                let buf_kb = u16::from_be_bytes([page[12], page[13]]) as u32;
+                let cur_kbps = u16::from_be_bytes([page[14], page[15]]) as u32;
+
+                caps.max_read_speed_kbps = max_kbps;
+                if max_kbps > 0 {
+                    caps.max_read_speed_x = ((max_kbps as f64) / 176.4).round() as u32;
+                }
+                if cur_kbps > 0 {
+                    caps.current_read_speed_x = ((cur_kbps as f64) / 176.4).round() as u32;
+                }
+                caps.buffer_kb = buf_kb;
+            }
+        }
+
+        // 2. SCSI GET CONFIGURATION (0x46) — Current Profile & Supported Profile List (Feature 0x0000)
+        let mut cfg_buf = [0u8; 256];
+        let cdb_get_cfg = [0x46, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00];
+        if scsi_read_cmd(handle, &cdb_get_cfg, &mut cfg_buf) {
+            let cur_profile = u16::from_be_bytes([cfg_buf[6], cfg_buf[7]]);
+            if cur_profile == 0 {
+                caps.current_media = "メディア未挿入".to_string();
+            } else if let Some(name) = mmc_profile_name(cur_profile) {
+                caps.current_media = if has_audio_cd && (cur_profile == 0x0008 || cur_profile == 0x0009 || cur_profile == 0x000A) {
+                    format!("{} (音楽CD)", name)
+                } else {
+                    name.to_string()
+                };
+            }
+
+            // Parse Profile List Feature (0x0000) if present at byte 8
+            if cfg_buf.len() >= 12 && cfg_buf[8] == 0x00 && cfg_buf[9] == 0x00 {
+                let add_len = cfg_buf[11] as usize;
+                let end = (12 + add_len).min(cfg_buf.len());
+                let mut idx = 12;
+                while idx + 4 <= end {
+                    let prof = u16::from_be_bytes([cfg_buf[idx], cfg_buf[idx + 1]]);
+                    if let Some(name) = mmc_profile_name(prof) {
+                        push_media(name);
+                    }
+                    idx += 4;
+                }
+            }
+        }
+
+        if caps.current_media.is_empty() {
+            caps.current_media = if has_audio_cd {
+                "音楽CD".to_string()
+            } else {
+                "メディア未挿入".to_string()
+            };
+        }
+
+        caps.supported_media = media_list;
+        caps
     }
 
     fn msf_to_lba(addr: [u8; 4]) -> u32 {
@@ -242,21 +518,48 @@ mod platform {
             if dtype == DRIVE_CDROM_TYPE {
                 let letter = root.trim_end_matches('\\').to_string();
                 let mut label = format!("Optical Drive ({})", letter);
+                let mut desc = StorageDescriptorInfo::default();
+                let mut caps = ScsiCapabilitiesInfo::default();
                 let mut has_audio_cd = false;
                 let mut track_count = 0u8;
 
-                if let Ok(h) = open_drive_handle(&letter) {
-                    label = query_drive_model(h, &label);
-                    unsafe { CloseHandle(h) };
-                    if let Ok(toc) = read_toc(&letter) {
-                        has_audio_cd = !toc.tracks.is_empty();
-                        track_count = toc.tracks.len() as u8;
-                    }
+                if let Ok(toc) = read_toc(&letter) {
+                    has_audio_cd = !toc.tracks.is_empty();
+                    track_count = toc.tracks.len() as u8;
                 }
+
+                if let Ok(h) = open_drive_handle_rw_or_r(&letter) {
+                    desc = query_storage_descriptor(h);
+                    let combined = format!("{} {}", desc.vendor, desc.product).trim().to_string();
+                    if !combined.is_empty() {
+                        label = combined;
+                    }
+                    caps = query_scsi_capabilities(h, has_audio_cd);
+                    unsafe { CloseHandle(h) };
+                }
+
                 let (read_offset, offset_verified) = lookup_drive_offset(&label);
                 drives.push(DriveInfo {
                     letter,
                     label,
+                    vendor: desc.vendor,
+                    product: desc.product,
+                    firmware: desc.firmware,
+                    serial_number: desc.serial_number,
+                    bus_type: desc.bus_type,
+                    loading_mechanism: caps.loading_mechanism,
+                    buffer_kb: caps.buffer_kb,
+                    max_read_speed_kbps: caps.max_read_speed_kbps,
+                    max_read_speed_x: caps.max_read_speed_x,
+                    current_read_speed_x: caps.current_read_speed_x,
+                    cdda_supported: caps.cdda_supported,
+                    accurate_stream: caps.accurate_stream,
+                    c2_pointers: caps.c2_pointers,
+                    rw_subchannel: caps.rw_subchannel,
+                    isrc_supported: caps.isrc_supported,
+                    upc_supported: caps.upc_supported,
+                    current_media: caps.current_media,
+                    supported_media: caps.supported_media,
                     has_audio_cd,
                     track_count,
                     read_offset,

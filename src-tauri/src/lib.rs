@@ -5,6 +5,7 @@ mod models;
 mod offsets;
 mod preview;
 mod reading;
+mod settings;
 mod tags;
 mod updater;
 
@@ -15,12 +16,23 @@ use models::{
     UpdateCheckResult, UpdateInstallRequest, UpdaterConfigStatus,
 };
 use reading::{SortReadingRequest, SortReadingResult};
+use serde_json::Value;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tauri::{AppHandle, State};
 use tauri_plugin_opener::OpenerExt;
 
 pub struct RipCancelState(pub Arc<AtomicBool>);
+
+#[tauri::command]
+fn load_app_settings() -> Option<Value> {
+    settings::load_settings()
+}
+
+#[tauri::command]
+fn save_app_settings(settings_data: Value) -> Result<(), String> {
+    settings::save_settings(settings_data)
+}
 
 #[tauri::command]
 async fn generate_sort_readings(request: SortReadingRequest) -> Result<Vec<SortReadingResult>, String> {
@@ -246,6 +258,8 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .manage(RipCancelState(Arc::new(AtomicBool::new(false))))
         .invoke_handler(tauri::generate_handler![
+            load_app_settings,
+            save_app_settings,
             generate_sort_readings,
             get_app_version,
             get_updater_config,

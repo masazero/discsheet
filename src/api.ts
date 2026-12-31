@@ -207,7 +207,7 @@ export function audioFileToSrc(filePath: string): string {
 }
 
 export async function getAppVersion(): Promise<string> {
-  if (!isTauri()) return '0.5.0';
+  if (!isTauri()) return '0.6.0';
   return invoke<string>('get_app_version');
 }
 
@@ -224,8 +224,8 @@ export async function saveUpdaterToken(token: string | null): Promise<UpdaterCon
 export async function checkForUpdates(): Promise<UpdateCheckResult> {
   if (!isTauri()) {
     return {
-      currentVersion: '0.5.0',
-      latestVersion: '0.5.0',
+      currentVersion: '0.6.0',
+      latestVersion: '0.6.0',
       hasUpdate: false,
       authRequired: false,
       releaseUrl: 'https://github.com/masazero/discsheet/releases',
@@ -235,7 +235,7 @@ export async function checkForUpdates(): Promise<UpdateCheckResult> {
       assetApiUrl: null,
       downloadUrl: null,
       assetSize: 0,
-      message: '最新バージョン (v0.5.0) を使用中です',
+      message: '最新バージョン (v0.6.0) を使用中です',
     };
   }
   return invoke<UpdateCheckResult>('check_for_updates');
@@ -260,4 +260,46 @@ export async function generateSortReadings(request: SortReadingRequest): Promise
     }));
   }
   return invoke<SortReadingResult[]>('generate_sort_readings', { request });
+}
+
+const LOCAL_SETTINGS_KEY = 'discsheet_settings_v1';
+
+export async function loadAppSettings(): Promise<Record<string, unknown> | null> {
+  if (isTauri()) {
+    try {
+      const disk = await invoke<Record<string, unknown> | null>('load_app_settings');
+      if (disk && typeof disk === 'object') {
+        try {
+          window.localStorage.setItem(LOCAL_SETTINGS_KEY, JSON.stringify(disk));
+        } catch {
+          // ignore
+        }
+        return disk;
+      }
+    } catch {
+      // fall through to localStorage
+    }
+  }
+  try {
+    const raw = window.localStorage.getItem(LOCAL_SETTINGS_KEY);
+    if (raw) return JSON.parse(raw) as Record<string, unknown>;
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
+export async function saveAppSettings(settingsData: Record<string, unknown>): Promise<void> {
+  try {
+    window.localStorage.setItem(LOCAL_SETTINGS_KEY, JSON.stringify(settingsData));
+  } catch {
+    // ignore
+  }
+  if (isTauri()) {
+    try {
+      await invoke('save_app_settings', { settingsData });
+    } catch {
+      // ignore
+    }
+  }
 }

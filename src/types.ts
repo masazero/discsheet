@@ -1,6 +1,24 @@
 export interface DriveInfo {
   letter: string;
   label: string;
+  vendor?: string;
+  product?: string;
+  firmware?: string;
+  serialNumber?: string;
+  busType?: string;
+  loadingMechanism?: string;
+  bufferKb?: number;
+  maxReadSpeedKbps?: number;
+  maxReadSpeedX?: number;
+  currentReadSpeedX?: number;
+  cddaSupported?: boolean | null;
+  accurateStream?: boolean | null;
+  c2Pointers?: boolean | null;
+  rwSubchannel?: boolean | null;
+  isrcSupported?: boolean | null;
+  upcSupported?: boolean | null;
+  currentMedia?: string;
+  supportedMedia?: string[];
   hasAudioCd: boolean;
   trackCount: number;
   readOffset: number;

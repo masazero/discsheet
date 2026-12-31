@@ -5,6 +5,24 @@ use serde::{Deserialize, Serialize};
 pub struct DriveInfo {
     pub letter: String,        // e.g. "D:"
     pub label: String,         // e.g. "PIONEER BD-RW BDR-XD08"
+    pub vendor: String,        // e.g. "PIONEER"
+    pub product: String,       // e.g. "BD-RW BDR-XD08"
+    pub firmware: String,      // e.g. "1.02"
+    pub serial_number: String, // e.g. "ABC123456"
+    pub bus_type: String,      // e.g. "USB", "SATA", "ATAPI"
+    pub loading_mechanism: String, // e.g. "トレイ式", "スロットイン"
+    pub buffer_kb: u32,        // Drive cache buffer in KB (e.g. 4096)
+    pub max_read_speed_kbps: u32,
+    pub max_read_speed_x: u32,
+    pub current_read_speed_x: u32,
+    pub cdda_supported: Option<bool>,
+    pub accurate_stream: Option<bool>,
+    pub c2_pointers: Option<bool>,
+    pub rw_subchannel: Option<bool>,
+    pub isrc_supported: Option<bool>,
+    pub upc_supported: Option<bool>,
+    pub current_media: String, // e.g. "CD-ROM (音楽CD)", "CD-R", "メディア未挿入"
+    pub supported_media: Vec<String>,
     pub has_audio_cd: bool,
     pub track_count: u8,
     pub read_offset: i32,
