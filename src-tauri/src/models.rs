@@ -253,6 +253,10 @@ pub struct RipRequest {
     pub existing_policy: String, // "skip" | "overwrite"
     #[serde(default)]
     pub id3_version: Option<String>, // "id3v23" | "id3v24" | "keep"
+    #[serde(default)]
+    pub add_replay_gain: bool, // Default false! Metadata-only Vorbis Comment via metaflac
+    #[serde(default)]
+    pub multi_disc_mode: String, // "normal" | "subfolder" | "prefix"
     pub album: String,
     pub album_artist: String,
     pub artist_sort: String,
@@ -267,6 +271,14 @@ pub struct RipRequest {
 
 fn default_existing_policy() -> String {
     "skip".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DriveMediaState {
+    pub has_audio_cd: bool,
+    pub track_count: u8,
+    pub cddb_disc_id: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -294,6 +306,8 @@ pub struct RipCompleteResult {
     pub completed_tracks: usize,
     pub skipped_tracks: usize,
     pub ejected: bool,
+    #[serde(default)]
+    pub replay_gain_applied: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -314,6 +328,10 @@ pub struct ExistingFileCheckRequest {
     pub album: String,
     pub album_artist: String,
     pub year: String,
+    #[serde(default)]
+    pub disc: String,
+    #[serde(default)]
+    pub multi_disc_mode: String,
     pub tracks: Vec<ExistingFileCheckTrack>,
 }
 

@@ -218,6 +218,7 @@ export interface RipCompleteResult {
   completedTracks: number;
   skippedTracks: number;
   ejected: boolean;
+  replayGainApplied?: boolean;
 }
 
 export interface ExistingFileCheckTrack {
@@ -234,6 +235,8 @@ export interface ExistingFileCheckRequest {
   album: string;
   albumArtist: string;
   year: string;
+  disc?: string;
+  multiDiscMode?: string;
   tracks: ExistingFileCheckTrack[];
 }
 
@@ -342,4 +345,57 @@ export interface SortReadingResult {
   id: string;
   reading: string;
   source: 'wikipedia' | 'msime' | 'rule';
+}
+
+export interface DriveMediaState {
+  hasAudioCd: boolean;
+  trackCount: number;
+  cddbDiscId: string;
+}
+
+export interface LyricsQueryItem {
+  id: string;
+  title: string;
+  artist: string;
+  album: string;
+  durationSec: number;
+}
+
+export interface LyricsFetchRequest {
+  items: LyricsQueryItem[];
+  preferSynced: boolean;
+}
+
+export interface LyricsFetchResult {
+  id: string;
+  lyrics: string | null;
+  synced: boolean;
+}
+
+export interface OrganizePlanItem {
+  id: string;
+  originalPath: string;
+  targetPath: string;
+}
+
+export interface OrganizeFilesRequest {
+  items: OrganizePlanItem[];
+  moveSidecars: boolean;
+  removeEmptyDirs: boolean;
+}
+
+export interface OrganizeFileResult {
+  id: string;
+  ok: boolean;
+  originalPath: string;
+  newPath: string;
+  error: string | null;
+}
+
+export interface OrganizeFilesResponse {
+  results: OrganizeFileResult[];
+  movedCount: number;
+  skippedCount: number;
+  sidecarsMoved: number;
+  removedDirs: number;
 }

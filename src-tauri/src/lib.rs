@@ -1,22 +1,27 @@
 mod cdrom;
 mod encoder;
+mod lyrics;
 mod metadata;
 mod models;
 mod offsets;
+mod organizer;
 mod preview;
 mod reading;
 mod settings;
 mod tags;
 mod updater;
 
+use lyrics::{LyricsFetchRequest, LyricsFetchResult};
 use models::{
     AudioVerifyResult, AutoCoverResult, CdPreviewResult, CdTocInfo, CoverCandidate, DriveInfo,
-    EncoderPreset, ExistingFileCheckRequest, ExistingFileCheckResult, MetadataCandidate,
-    ResizedImageResult, RipCompleteResult, RipRequest, SteSaveItem, SteSaveResult, SteTrack,
-    UpdateCheckResult, UpdateInstallRequest, UpdaterConfigStatus,
+    DriveMediaState, EncoderPreset, ExistingFileCheckRequest, ExistingFileCheckResult,
+    MetadataCandidate, ResizedImageResult, RipCompleteResult, RipRequest, SteSaveItem,
+    SteSaveResult, SteTrack, UpdateCheckResult, UpdateInstallRequest, UpdaterConfigStatus,
 };
+use organizer::{OrganizeFilesRequest, OrganizeFilesResponse};
 use reading::{SortReadingRequest, SortReadingResult};
 use serde_json::Value;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tauri::{AppHandle, State};
@@ -37,6 +42,49 @@ fn save_app_settings(settings_data: Value) -> Result<(), String> {
 #[tauri::command]
 async fn generate_sort_readings(request: SortReadingRequest) -> Result<Vec<SortReadingResult>, String> {
     reading::generate_sort_readings(request).await
+}
+
+#[tauri::command]
+async fn fetch_lyrics_batch(request: LyricsFetchRequest) -> Result<Vec<LyricsFetchResult>, String> {
+    lyrics::fetch_lyrics_batch(request).await
+}
+
+#[tauri::command]
+fn scan_dropped_paths(paths: Vec<String>) -> Result<Vec<SteTrack>, String> {
+    tags::scan_paths_tracks(paths)
+}
+
+#[tauri::command]
+fn organize_files_by_tags(request: OrganizeFilesRequest) -> OrganizeFilesResponse {
+    organizer::organize_files_by_tags(request)
+}
+
+#[tauri::command]
+fn get_startup_open_paths() -> Vec<String> {
+    organizer::get_startup_open_paths()
+}
+
+#[tauri::command]
+fn get_explorer_menu_status() -> bool {
+    organizer::get_explorer_menu_status()
+}
+
+#[tauri::command]
+fn set_explorer_menu_enabled(enabled: bool) -> Result<bool, String> {
+    organizer::set_explorer_menu_enabled(enabled)
+}
+
+#[tauri::command]
+fn check_drive_media_state(drive_letter: String) -> DriveMediaState {
+    cdrom::check_drive_media_state(&drive_letter)
+}
+
+#[tauri::command]
+async fn apply_replay_gain_flac(app: AppHandle, paths: Vec<String>) -> Result<usize, String> {
+    let pbufs: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
+    tokio::task::spawn_blocking(move || encoder::apply_replay_gain_flac(&app, &pbufs))
+        .await
+        .map_err(|e| format!("ReplayGain タスク失敗: {}", e))?
 }
 
 #[tauri::command]
@@ -261,6 +309,14 @@ pub fn run() {
             load_app_settings,
             save_app_settings,
             generate_sort_readings,
+            fetch_lyrics_batch,
+            scan_dropped_paths,
+            organize_files_by_tags,
+            get_startup_open_paths,
+            get_explorer_menu_status,
+            set_explorer_menu_enabled,
+            check_drive_media_state,
+            apply_replay_gain_flac,
             get_app_version,
             get_updater_config,
             save_updater_token,

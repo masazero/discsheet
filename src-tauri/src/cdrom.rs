@@ -793,3 +793,18 @@ mod platform {
 }
 
 pub use platform::{eject_drive, list_drives, read_audio_sectors, read_toc};
+
+pub fn check_drive_media_state(drive_letter: &str) -> crate::models::DriveMediaState {
+    match read_toc(drive_letter) {
+        Ok(toc) => crate::models::DriveMediaState {
+            has_audio_cd: !toc.tracks.is_empty(),
+            track_count: toc.tracks.len() as u8,
+            cddb_disc_id: toc.cddb_disc_id,
+        },
+        Err(_) => crate::models::DriveMediaState {
+            has_audio_cd: false,
+            track_count: 0,
+            cddb_disc_id: String::new(),
+        },
+    }
+}

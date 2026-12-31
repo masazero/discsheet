@@ -1,18 +1,23 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  applyReplayGainFlac,
   audioFileToSrc,
   autoFetchCover,
   cancelCdRip,
+  checkDriveMediaState,
   checkExistingRipFiles,
   checkForUpdates,
   downloadAndInstallUpdate,
   ejectOpticalDrive,
   fetchCoverResized,
+  fetchLyricsBatch,
   generateSortReadings,
   getAppVersion,
   getCdStreamUrl,
   getDefaultMusicDir,
   getEncodersDir,
+  getExplorerMenuStatus,
+  getStartupOpenPaths,
   getUpdaterConfig,
   listEncoders,
   listOpticalDrives,
@@ -20,18 +25,22 @@ import {
   lookupCdMetadata,
   onRipProgress,
   onUpdateProgress,
+  onWindowFileDrop,
   openExternalUrl,
   openFolderInExplorer,
+  organizeFilesByTags,
   pickFolderDialog,
   readCdToc,
   resizeCoverDataUrl,
   saveAppSettings,
   saveSteTracks,
   saveUpdaterToken,
+  scanDroppedPaths,
   scanMusicFolder,
   searchAlbumCovers,
   searchCdMetadata,
   searchWebCovers,
+  setExplorerMenuEnabled as setExplorerMenuEnabledApi,
   startCdRip,
   verifyAudioFiles,
 } from './api';
@@ -42,6 +51,7 @@ import type {
   CoverCandidate,
   DriveInfo,
   EncoderPreset,
+  LyricsQueryItem,
   MetadataCandidate,
   SortReadingItem,
   SteSaveItem,
@@ -51,11 +61,18 @@ import type {
   UpdaterConfigStatus,
 } from './types';
 import {
+  buildFormattedTrackPath,
+  cleanFeatNotation,
+  cleanInstrumentalBrackets,
+  cleanJapaneseCddbAll,
+  cleanWaveDashAndSpaces,
   formatDuration,
   guessSortKey,
+  parseDiscNumbers,
   parseDurationSec,
   sanitizePathPart,
   toHalfWidth,
+  toTitleCaseEn,
 } from './utils/text';
 import {
   describeCdAudioSpec,
@@ -323,7 +340,42 @@ export default function App() {
   const [optSortUseWiki, setOptSortUseWiki] = useState<boolean>(
     typeof initCfg.optSortUseWiki === 'boolean' ? initCfg.optSortUseWiki : true
   );
+  // ReplayGain defaults strictly to FALSE (OFF) to leave audio untouched unless explicitly opted in
+  const [optReplayGain, setOptReplayGain] = useState<boolean>(
+    typeof initCfg.optReplayGain === 'boolean' ? initCfg.optReplayGain : false
+  );
+  const [optAutoDetectCd, setOptAutoDetectCd] = useState<boolean>(
+    typeof initCfg.optAutoDetectCd === 'boolean' ? initCfg.optAutoDetectCd : true
+  );
+  const [optMultiDiscMode, setOptMultiDiscMode] = useState<'subfolder' | 'prefix' | 'normal'>(
+    initCfg.optMultiDiscMode === 'prefix' || initCfg.optMultiDiscMode === 'normal'
+      ? initCfg.optMultiDiscMode
+      : 'subfolder'
+  );
+  const [optLyricsSynced, setOptLyricsSynced] = useState<boolean>(
+    typeof initCfg.optLyricsSynced === 'boolean' ? initCfg.optLyricsSynced : false
+  );
+  const [explorerMenuEnabled, setExplorerMenuEnabled] = useState<boolean>(false);
   const [sortGenerating, setSortGenerating] = useState<boolean>(false);
+  const [lyricsFetching, setLyricsFetching] = useState<boolean>(false);
+  const [steApplyingRg, setSteApplyingRg] = useState<boolean>(false);
+  const [dragOverWindow, setDragOverWindow] = useState<boolean>(false);
+  const [cleanMenuOpen, setCleanMenuOpen] = useState<boolean>(false);
+  const [pendingMultiDisc, setPendingMultiDisc] = useState<{
+    nextDisc: number;
+    totalDiscs: number;
+    album: string;
+    albumArtist: string;
+    artistSort: string;
+    albumSort: string;
+    year: string;
+    genre: string;
+    catalog: string;
+    coverUrl: string | null;
+    coverMeta: string;
+  } | null>(null);
+  const pendingMultiDiscRef = useRef(pendingMultiDisc);
+  pendingMultiDiscRef.current = pendingMultiDisc;
 
   // Column visibility picker (persisted!)
   const [visibleCols, setVisibleCols] = useState<Record<OptionalColKey, boolean>>(() =>
@@ -373,8 +425,15 @@ export default function App() {
   const [fnDir, setFnDir] = useState<'to-file' | 'to-tag'>('to-file');
   const [fnFormat, setFnFormat] = useState('%TRACK% - %TITLE%');
 
+  const [organizeModalOpen, setOrganizeModalOpen] = useState(false);
+  const [organizeBaseDir, setOrganizeBaseDir] = useState('');
+  const [organizePattern, setOrganizePattern] = useState('%ALBUMARTIST%\\%ALBUM%\\%TRACK% - %TITLE%');
+  const [organizeMoveSidecars, setOrganizeMoveSidecars] = useState(true);
+  const [organizeRemoveEmpty, setOrganizeRemoveEmpty] = useState(true);
+  const [organizing, setOrganizing] = useState(false);
+
   // Software Version & Auto-Updater state
-  const [appVersion, setAppVersion] = useState<string>('0.6.0');
+  const [appVersion, setAppVersion] = useState<string>('0.7.0');
   const [updaterConfig, setUpdaterConfig] = useState<UpdaterConfigStatus>({
     hasToken: false,
     repo: 'masazero/discsheet',
@@ -588,15 +647,19 @@ export default function App() {
   // Apply MetadataCandidate to CD grid
   const applyCandidate = useCallback(
     async (cand: MetadataCandidate, currentToc: CdTocInfo | null) => {
+      const carry = pendingMultiDiscRef.current;
+      const effectiveAlbum = carry?.album || cand.album;
+      const effectiveArtist = carry?.albumArtist || cand.albumArtist;
+      const effectiveDisc = carry ? `${carry.nextDisc}/${carry.totalDiscs}` : cand.disc || '1/1';
       setCdAlbum({
-        album: cand.album,
-        albumArtist: cand.albumArtist,
-        artistSort: cand.artistSort || guessSortKey(cand.albumArtist),
-        albumSort: cand.albumSort || guessSortKey(cand.album),
-        year: cand.year,
-        genre: cand.genre,
-        disc: cand.disc || '1/1',
-        catalog: cand.catalog,
+        album: effectiveAlbum,
+        albumArtist: effectiveArtist,
+        artistSort: carry?.artistSort || cand.artistSort || guessSortKey(effectiveArtist),
+        albumSort: carry?.albumSort || cand.albumSort || guessSortKey(effectiveAlbum),
+        year: carry?.year || cand.year,
+        genre: carry?.genre || cand.genre,
+        disc: effectiveDisc,
+        catalog: carry?.catalog || cand.catalog,
         releaseId: cand.releaseId,
         releaseGroupId: cand.releaseGroupId || undefined,
       });
@@ -627,7 +690,7 @@ export default function App() {
                 lengthSectors: t.lengthSectors,
                 num: String(t.trackNumber).padStart(2, '0'),
                 title: mt?.title || `Track ${String(t.trackNumber).padStart(2, '0')}`,
-                artist: mt?.artist || cand.albumArtist,
+                artist: mt?.artist || effectiveArtist,
                 composer: mt?.composer || '',
                 titleSort: mt?.titleSort || '',
                 ...emptyExt,
@@ -646,7 +709,7 @@ export default function App() {
               lengthSectors: parseDurationSec(mt.duration) * 75,
               num: mt.num || String(i + 1).padStart(2, '0'),
               title: mt.title,
-              artist: mt.artist || cand.albumArtist,
+              artist: mt.artist || effectiveArtist,
               composer: mt.composer || '',
               titleSort: mt.titleSort || '',
               ...emptyExt,
@@ -663,11 +726,11 @@ export default function App() {
 
       // Automatically compute Japanese Sort readings (MS-IME + Wikipedia) in parallel with cover art
       const sortItems: SortReadingItem[] = [];
-      if (cand.albumArtist) {
-        sortItems.push({ id: '__artist__', text: cand.albumArtist, kind: 'artist' });
+      if (!carry?.artistSort && effectiveArtist) {
+        sortItems.push({ id: '__artist__', text: effectiveArtist, kind: 'artist' });
       }
-      if (cand.album) {
-        sortItems.push({ id: '__album__', text: cand.album, kind: 'album' });
+      if (!carry?.albumSort && effectiveAlbum) {
+        sortItems.push({ id: '__album__', text: effectiveAlbum, kind: 'album' });
       }
       merged.forEach((tr) => {
         if (!tr.titleSort && tr.title && !/^Track \d+$/i.test(tr.title)) {
@@ -685,18 +748,25 @@ export default function App() {
           : Promise.resolve([]);
 
       setCoverFetching(true);
-      setCdCoverUrl(null);
-      setCdCoverMeta('ジャケット自動取得中...');
+      if (carry?.coverUrl) {
+        setCdCoverUrl(carry.coverUrl);
+        setCdCoverMeta(`${carry.coverMeta} (前Disc引継)`);
+      } else {
+        setCdCoverUrl(null);
+        setCdCoverMeta('ジャケット自動取得中...');
+      }
       try {
         const [res, readings] = await Promise.all([
-          autoFetchCover({
-            coverUrl: cand.coverUrl,
-            mbReleaseId: cand.source === 'musicbrainz' ? cand.releaseId : null,
-            mbReleaseGroupId: cand.releaseGroupId || null,
-            album: cand.album,
-            artist: cand.albumArtist,
-            maxDim: optCoverMaxDim,
-          }),
+          carry?.coverUrl
+            ? Promise.resolve(null)
+            : autoFetchCover({
+                coverUrl: cand.coverUrl,
+                mbReleaseId: cand.source === 'musicbrainz' ? cand.releaseId : null,
+                mbReleaseGroupId: cand.releaseGroupId || null,
+                album: effectiveAlbum,
+                artist: effectiveArtist,
+                maxDim: optCoverMaxDim,
+              }),
           sortPromise,
         ]);
 
@@ -728,11 +798,14 @@ export default function App() {
         if (res) {
           setCdCoverUrl(res.dataUrl);
           setCdCoverMeta(`${res.width}×${res.height} · ${res.source}`);
-        } else {
+        } else if (!carry?.coverUrl) {
           setCdCoverMeta('未検出（「候補から選択」/ Google検索可）');
         }
+        if (carry) {
+          setPendingMultiDisc(null);
+        }
       } catch {
-        setCdCoverMeta('未検出（「候補から選択」/ Google検索可）');
+        if (!carry?.coverUrl) setCdCoverMeta('未検出（「候補から選択」/ Google検索可）');
       } finally {
         setCoverFetching(false);
       }
@@ -820,18 +893,48 @@ export default function App() {
     [applyCandidate, showToast]
   );
 
+  // Open dropped or CLI-passed folders/files directly in STE Folder Tag Editor mode
+  const openPathsInSte = useCallback(
+    async (paths: string[], label?: string) => {
+      if (!paths || paths.length === 0) return;
+      try {
+        setStatusMsg('ドラッグ＆ドロップされた音楽ファイルを読み込み中...');
+        const tracks = await scanDroppedPaths(paths);
+        if (tracks.length === 0) {
+          showToast('対応する音声ファイル（FLAC/MP3/M4A/WAV等）が見つかりませんでした', 'retry');
+          return;
+        }
+        setSteFolder(label || (paths.length === 1 ? paths[0] : `${paths.length} 件のフォルダ/ファイル`));
+        setSteTracks(tracks);
+        setSteBaseline(tracks.map((t) => ({ ...t })));
+        setMode('ste');
+        setActive({ r: 0, c: 1 });
+        setAnchor({ r: 0, c: 1 });
+        setStatusMsg(`${tracks.length} ファイルをタグ編集モードで読み込みました`);
+        showToast(`${tracks.length} ファイルを読み込みました（フォルダタグ編集）`, 'accurate');
+      } catch (err) {
+        showToast(`ファイル読み込み失敗: ${String(err)}`, 'fault');
+      }
+    },
+    [showToast]
+  );
+
   // Refresh optical drives, encoders & persisted settings on startup
   const refreshEnvironment = useCallback(async () => {
     setCdPhase('detecting_drives');
     setStatusMsg('光学ドライブとエンコーダを確認中...');
     try {
-      const [saved, musicDir, encDir, encList, drvList] = await Promise.all([
+      const [saved, musicDir, encDir, encList, drvList, expMenu, startupPaths] = await Promise.all([
         loadAppSettings(),
         getDefaultMusicDir(),
         getEncodersDir(),
         listEncoders(),
         listOpticalDrives(),
+        getExplorerMenuStatus(),
+        getStartupOpenPaths(),
       ]);
+
+      setExplorerMenuEnabled(expMenu);
 
       let savedOutputDir = '';
       let savedCodecId = '';
@@ -861,6 +964,16 @@ export default function App() {
           setOptSortScript(saved.optSortScript);
         }
         if (typeof saved.optSortUseWiki === 'boolean') setOptSortUseWiki(saved.optSortUseWiki);
+        if (typeof saved.optReplayGain === 'boolean') setOptReplayGain(saved.optReplayGain);
+        if (typeof saved.optAutoDetectCd === 'boolean') setOptAutoDetectCd(saved.optAutoDetectCd);
+        if (
+          saved.optMultiDiscMode === 'subfolder' ||
+          saved.optMultiDiscMode === 'prefix' ||
+          saved.optMultiDiscMode === 'normal'
+        ) {
+          setOptMultiDiscMode(saved.optMultiDiscMode);
+        }
+        if (typeof saved.optLyricsSynced === 'boolean') setOptLyricsSynced(saved.optLyricsSynced);
         if (typeof saved.playAutoNext === 'boolean') setPlayAutoNext(saved.playAutoNext);
         if (typeof saved.playVol === 'number' && saved.playVol >= 0 && saved.playVol <= 1) setPlayVol(saved.playVol);
       }
@@ -878,31 +991,112 @@ export default function App() {
 
       settingsLoadedRef.current = true;
 
+      // If launched via Windows Explorer right-click menu ("DiscSheet でタグ編集"), open those paths directly!
+      if (startupPaths.length > 0) {
+        await openPathsInSte(startupPaths);
+      }
+
       const withCd = drvList.find((d) => d.hasAudioCd) || drvList[0];
       if (withCd) {
         setSelectedDrive(withCd.letter);
-        if (withCd.hasAudioCd) {
+        if (withCd.hasAudioCd && startupPaths.length === 0) {
           await scanDrive(withCd.letter);
-        } else {
+        } else if (!withCd.hasAudioCd) {
           setCdPhase('no_disc');
           setCdCoverMeta('CD未挿入');
-          setStatusMsg('音楽CDを光学ドライブに挿入して「再読込」を押してください');
+          if (startupPaths.length === 0) {
+            setStatusMsg('音楽CDを光学ドライブに挿入すると自動検知して読み込みます');
+          }
         }
       } else {
         setCdPhase('no_disc');
         setCdCoverMeta('光学ドライブ未検出');
-        setStatusMsg('光学ドライブが検出されませんでした');
+        if (startupPaths.length === 0) {
+          setStatusMsg('光学ドライブが検出されませんでした');
+        }
       }
     } catch (err) {
       settingsLoadedRef.current = true;
       setCdPhase('error');
       setStatusMsg(String(err));
     }
-  }, [scanDrive]);
+  }, [scanDrive, openPathsInSte]);
 
   useEffect(() => {
     refreshEnvironment();
   }, [refreshEnvironment]);
+
+  // Native Tauri Window Drag & Drop (folders or audio files -> auto-switch to STE mode!)
+  useEffect(() => {
+    let unlisten: (() => void) | null = null;
+    let alive = true;
+    onWindowFileDrop((ev) => {
+      if (!alive) return;
+      if (ev.type === 'enter' || ev.type === 'over') {
+        setDragOverWindow(true);
+      } else if (ev.type === 'leave') {
+        setDragOverWindow(false);
+      } else if (ev.type === 'drop') {
+        setDragOverWindow(false);
+        const paths = ev.paths || [];
+        if (paths.length === 0) return;
+        // Let single image file drops be handled by the cover art dropzone when user drops an image
+        const isOnlyImages = paths.every((p) => /\.(jpe?g|png|webp|bmp)$/i.test(p));
+        if (isOnlyImages) return;
+        openPathsInSte(paths);
+      }
+    }).then((fn) => {
+      if (alive) unlisten = fn;
+      else fn();
+    });
+    return () => {
+      alive = false;
+      if (unlisten) unlisten();
+    };
+  }, [openPathsInSte]);
+
+  // Automatic CD insertion / disc-swap detection (polls lightweight TOC check every 3.5s when idle in CD mode)
+  const lastKnownDiscIdRef = useRef<string>('');
+  useEffect(() => {
+    if (toc?.cddbDiscId) {
+      lastKnownDiscIdRef.current = toc.cddbDiscId;
+    } else if (cdPhase === 'no_disc') {
+      lastKnownDiscIdRef.current = '';
+    }
+  }, [toc?.cddbDiscId, cdPhase]);
+
+  useEffect(() => {
+    if (!optAutoDetectCd || mode !== 'cd' || !selectedDrive || ripping || cdLoading) return;
+    let busy = false;
+    const timer = window.setInterval(async () => {
+      if (busy) return;
+      busy = true;
+      try {
+        const st = await checkDriveMediaState(selectedDrive);
+        const prevId = lastKnownDiscIdRef.current;
+        if (st.hasAudioCd && st.cddbDiscId && st.cddbDiscId !== prevId) {
+          lastKnownDiscIdRef.current = st.cddbDiscId;
+          showToast(`音楽CD（${st.trackCount}曲）の挿入を自動検知しました`, 'accurate');
+          listOpticalDrives().then(setDrives).catch(() => {});
+          await scanDrive(selectedDrive);
+        } else if (!st.hasAudioCd && prevId) {
+          lastKnownDiscIdRef.current = '';
+          setToc(null);
+          setCdTracks([]);
+          setCdBaseline([]);
+          setDbCandidates([]);
+          setCdPhase('no_disc');
+          setCdCoverMeta('CD未挿入');
+          setStatusMsg('CDが排出されました（次のCDを挿入すると自動で読み込みます）');
+        }
+      } catch {
+        // ignore transient drive busy states
+      } finally {
+        busy = false;
+      }
+    }, 3500);
+    return () => window.clearInterval(timer);
+  }, [optAutoDetectCd, mode, selectedDrive, ripping, cdLoading, scanDrive, showToast]);
 
   // Auto-save all user preferences (including visible tag columns!) to %APPDATA%\DiscSheet\settings.json & localStorage
   useEffect(() => {
@@ -925,6 +1119,10 @@ export default function App() {
         optReadOffsetOverride,
         optSortScript,
         optSortUseWiki,
+        optReplayGain,
+        optAutoDetectCd,
+        optMultiDiscMode,
+        optLyricsSynced,
         playAutoNext,
         playVol,
       });
@@ -947,6 +1145,10 @@ export default function App() {
     optReadOffsetOverride,
     optSortScript,
     optSortUseWiki,
+    optReplayGain,
+    optAutoDetectCd,
+    optMultiDiscMode,
+    optLyricsSynced,
     playAutoNext,
     playVol,
   ]);
@@ -1075,6 +1277,8 @@ export default function App() {
           album: cdAlbum.album,
           albumArtist: cdAlbum.albumArtist,
           year: cdAlbum.year,
+          disc: cdAlbum.disc,
+          multiDiscMode: optMultiDiscMode,
           tracks: cdTracks.map((t) => ({
             trackNumber: t.trackNumber,
             num: t.num,
@@ -1373,6 +1577,8 @@ export default function App() {
         coverMaxDim: optCoverMaxDim,
         existingPolicy: opts.existingPolicy,
         id3Version: steId3Version,
+        addReplayGain: optReplayGain,
+        multiDiscMode: optMultiDiscMode,
         album: cdAlbum.album,
         albumArtist: cdAlbum.albumArtist,
         artistSort: cdAlbum.artistSort,
@@ -1405,15 +1611,37 @@ export default function App() {
       setLastLogText(res.logText);
       setLastOutputDir(res.outputDir);
       const skipSuffix = res.skippedTracks > 0 ? ` / 既存スキップ ${res.skippedTracks}曲` : '';
+      const rgSuffix = res.replayGainApplied ? ' · ReplayGain済' : '';
+
+      // Multi-disc automatic continuity: if ripping Disc 1/2 (cur < total), arm Disc 2/2 carry-over!
+      const { cur: curDisc, total: totDisc } = parseDiscNumbers(cdAlbum.disc);
+      if (totDisc > 1 && curDisc < totDisc) {
+        setPendingMultiDisc({
+          nextDisc: curDisc + 1,
+          totalDiscs: totDisc,
+          album: cdAlbum.album,
+          albumArtist: cdAlbum.albumArtist,
+          artistSort: cdAlbum.artistSort,
+          albumSort: cdAlbum.albumSort,
+          year: cdAlbum.year,
+          genre: cdAlbum.genre,
+          catalog: cdAlbum.catalog,
+          coverUrl: cdCoverUrl,
+          coverMeta: cdCoverMeta,
+        });
+      }
+
       setStatusMsg(
         res.ejected
-          ? `完了 (${res.completedTracks}曲${skipSuffix}) · トレイ排出済`
-          : `完了 (${res.completedTracks}曲${skipSuffix})`
+          ? `完了 (${res.completedTracks}曲${skipSuffix}${rgSuffix}) · トレイ排出済`
+          : `完了 (${res.completedTracks}曲${skipSuffix}${rgSuffix})`
       );
       showToast(
-        res.ejected
-          ? `${res.completedTracks}曲のリッピング完了${skipSuffix}！トレイを排出しました`
-          : `${res.completedTracks}曲のリッピングが完了しました${skipSuffix}`,
+        totDisc > 1 && curDisc < totDisc
+          ? `Disc ${curDisc}/${totDisc} 完了${rgSuffix}！Disc ${curDisc + 1}/${totDisc} を挿入すると情報を引き継いで自動読込します`
+          : res.ejected
+          ? `${res.completedTracks}曲のリッピング完了${skipSuffix}${rgSuffix}！トレイを排出しました`
+          : `${res.completedTracks}曲のリッピングが完了しました${skipSuffix}${rgSuffix}`,
         'accurate'
       );
     } catch (err) {
@@ -1896,30 +2124,241 @@ export default function App() {
     handleTogglePlay(visibleRows[nextIdx]);
   };
 
-  // 1-Click Japanese cleaners
-  const handleZenkakuToHankaku = () => {
+  // 1-Click Japanese CDDB / STE text cleaners
+  const handleCleanText = (kind: 'all' | 'halfwidth' | 'feat' | 'wave' | 'inst' | 'titlecase') => {
+    setCleanMenuOpen(false);
+    const fn =
+      kind === 'all'
+        ? cleanJapaneseCddbAll
+        : kind === 'halfwidth'
+        ? toHalfWidth
+        : kind === 'feat'
+        ? cleanFeatNotation
+        : kind === 'wave'
+        ? cleanWaveDashAndSpaces
+        : kind === 'inst'
+        ? cleanInstrumentalBrackets
+        : toTitleCaseEn;
+    const labelMap: Record<typeof kind, string> = {
+      all: 'おまかせ一括表記クリーニング',
+      halfwidth: '全角英数・スペースを半角に統一',
+      feat: 'feat. 表記を統一',
+      wave: '波ダッシュ(〜)・余白を整理',
+      inst: 'Instrumental / Off Vocal 括弧を統一',
+      titlecase: '英語 Title Case へ整形',
+    };
+
     let changed = 0;
     pushHistory();
     if (mode === 'cd') {
       setCdAlbum((prev) => {
-        const na = toHalfWidth(prev.album);
-        const naa = toHalfWidth(prev.albumArtist);
+        const na = fn(prev.album);
+        const naa = fn(prev.albumArtist);
         if (na !== prev.album) changed++;
         if (naa !== prev.albumArtist) changed++;
         return { ...prev, album: na, albumArtist: naa };
       });
     }
+    const targetFields =
+      kind === 'titlecase'
+        ? (['title', 'artist', 'composer'] as const)
+        : (['title', 'artist', 'composer', 'titleSort', 'comment', 'publisher', 'lyricist', 'arranger', 'grouping'] as const);
     updateCells((row) => {
-      (['title', 'artist', 'composer', 'titleSort', 'comment', 'publisher', 'lyricist', 'arranger', 'grouping'] as const).forEach((k) => {
+      targetFields.forEach((k) => {
         const cur = row[k] || '';
-        const conv = toHalfWidth(cur);
+        const conv = fn(cur);
         if (conv !== cur) {
           row[k] = conv;
           changed++;
         }
       });
+      if (mode === 'ste' && 'album' in row) {
+        const st = row as SteTrack;
+        const na = fn(st.album);
+        const naa = fn(st.albumArtist);
+        if (na !== st.album) {
+          st.album = na;
+          changed++;
+        }
+        if (naa !== st.albumArtist) {
+          st.albumArtist = naa;
+          changed++;
+        }
+      }
     }, false);
-    showToast(changed > 0 ? `全角英数・スペースを半角に統一（${changed}箇所修正）` : '修正対象の全角文字はありませんでした', changed > 0 ? 'accurate' : 'laser');
+    showToast(
+      changed > 0 ? `${labelMap[kind]}（${changed}箇所修正）` : '修正対象の文字列はありませんでした',
+      changed > 0 ? 'accurate' : 'laser'
+    );
+  };
+
+  // Batch fetch lyrics via free open LRCLIB API (supports plain & synced .lrc)
+  const handleFetchLyrics = async () => {
+    if (lyricsFetching || visibleRows.length === 0) return;
+    const items: LyricsQueryItem[] = visibleRows
+      .filter((r) => r.title.trim() && !/^Track \d+$/i.test(r.title.trim()))
+      .map((r) => ({
+        id: r.id,
+        title: r.title.trim(),
+        artist: (r.artist || inspectorAlbum.albumArtist).trim(),
+        album: ('album' in r ? r.album : cdAlbum.album).trim(),
+        durationSec: parseDurationSec(r.duration),
+      }));
+    if (items.length === 0) {
+      showToast('歌詞検索対象の曲名がありません', 'retry');
+      return;
+    }
+
+    setLyricsFetching(true);
+    setStatusMsg(`LRCLIB から歌詞を一括検索中 (${items.length}曲)...`);
+    try {
+      const results = await fetchLyricsBatch({ items, preferSynced: optLyricsSynced });
+      const hits = results.filter((r) => r.lyrics && r.lyrics.trim().length > 0);
+      if (hits.length === 0) {
+        setStatusMsg('LRCLIB で一致する歌詞が見つかりませんでした');
+        showToast('一致する歌詞が見つかりませんでした', 'retry');
+        return;
+      }
+      const map = new Map(hits.map((h) => [h.id, h]));
+      pushHistory();
+      updateCells((row) => {
+        const hit = map.get(row.id);
+        if (hit?.lyrics) row.lyrics = hit.lyrics;
+      }, false);
+      // Automatically show the Lyrics column so the user can inspect results right away
+      setVisibleCols((prev) => (prev.lyrics ? prev : { ...prev, lyrics: true }));
+      const syncedCount = hits.filter((h) => h.synced).length;
+      const suffix = syncedCount > 0 ? `（うち同期歌詞 ${syncedCount}曲）` : '';
+      const msg = `${hits.length} / ${items.length} 曲の歌詞を取得しました${suffix}`;
+      setStatusMsg(msg);
+      showToast(msg, 'accurate');
+    } catch (err) {
+      showToast(`歌詞取得エラー: ${String(err)}`, 'fault');
+    } finally {
+      setLyricsFetching(false);
+    }
+  };
+
+  // Multi-disc manual arming helper (carry album metadata & cover art to Disc N+1)
+  const handleArmNextDisc = async () => {
+    const { cur, total } = parseDiscNumbers(cdAlbum.disc);
+    const nextTotal = Math.max(total, cur + 1);
+    const nextDisc = cur + 1;
+    setPendingMultiDisc({
+      nextDisc,
+      totalDiscs: nextTotal,
+      album: cdAlbum.album,
+      albumArtist: cdAlbum.albumArtist,
+      artistSort: cdAlbum.artistSort,
+      albumSort: cdAlbum.albumSort,
+      year: cdAlbum.year,
+      genre: cdAlbum.genre,
+      catalog: cdAlbum.catalog,
+      coverUrl: cdCoverUrl,
+      coverMeta: cdCoverMeta,
+    });
+    if (selectedDrive) {
+      ejectOpticalDrive(selectedDrive).catch(() => {});
+    }
+    showToast(`Disc ${nextDisc}/${nextTotal} への引継ぎを待機中（次のCDを挿入してください）`, 'accurate');
+  };
+
+  // Optional manual ReplayGain calculation for STE FLAC files (never runs automatically!)
+  const handleApplySteReplayGain = async () => {
+    const flacPaths = visibleSteRows
+      .filter((r) => r.filePath.toLowerCase().endsWith('.flac'))
+      .map((r) => r.filePath);
+    if (flacPaths.length === 0) {
+      showToast('対象の FLAC ファイルがありません', 'retry');
+      return;
+    }
+    setSteApplyingRg(true);
+    setStatusMsg(`metaflac で ReplayGain タグを計算中 (${flacPaths.length}曲・音声PCM無改変)...`);
+    try {
+      const cnt = await applyReplayGainFlac(flacPaths);
+      const msg = `${cnt} 曲の FLAC に ReplayGain タグを付与しました（音声本体は無改変）`;
+      setStatusMsg(msg);
+      showToast(msg, 'accurate');
+    } catch (err) {
+      showToast(String(err), 'fault');
+    } finally {
+      setSteApplyingRg(false);
+    }
+  };
+
+  // Open STE Tag -> Folder Hierarchy Organize Modal
+  const handleOpenOrganizeModal = () => {
+    setOrganizeBaseDir((prev) => prev || outputBaseDir || steFolder);
+    setOrganizePattern((prev) => prev || pathPattern);
+    setOrganizeModalOpen(true);
+  };
+
+  const organizePlanPreview = useMemo(() => {
+    const base = (organizeBaseDir || outputBaseDir || '').trim();
+    const pat = (organizePattern || pathPattern || '%ALBUMARTIST%\\%ALBUM%\\%TRACK% - %TITLE%').trim();
+    return visibleSteRows.map((tr) => {
+      const ext = tr.filePath.split('.').pop() || 'flac';
+      const targetPath = base
+        ? buildFormattedTrackPath({
+            baseDir: base,
+            pattern: pat,
+            extension: ext,
+            albumArtist: tr.albumArtist || tr.artist || 'Unknown Artist',
+            album: tr.album || 'Unknown Album',
+            year: tr.year || '',
+            disc: tr.disc || '1/1',
+            multiDiscMode: optMultiDiscMode,
+            trackNum: tr.num || '01',
+            title: tr.title || tr.filename.replace(/\.[^.]+$/, ''),
+          })
+        : tr.filePath;
+      return {
+        id: tr.id,
+        originalPath: tr.filePath,
+        targetPath,
+        changed: tr.filePath.toLowerCase() !== targetPath.toLowerCase(),
+      };
+    });
+  }, [visibleSteRows, organizeBaseDir, organizePattern, outputBaseDir, pathPattern, optMultiDiscMode]);
+
+  const handleRunOrganize = async () => {
+    const targets = organizePlanPreview.filter((p) => p.changed);
+    if (targets.length === 0) {
+      showToast('移動が必要なファイルはありません（すべて規則通りのパスです）', 'laser');
+      return;
+    }
+    setOrganizing(true);
+    setStatusMsg(`タグ情報から ${targets.length} ファイルをフォルダ整理中...`);
+    try {
+      const res = await organizeFilesByTags({
+        items: targets.map((t) => ({ id: t.id, originalPath: t.originalPath, targetPath: t.targetPath })),
+        moveSidecars: organizeMoveSidecars,
+        removeEmptyDirs: organizeRemoveEmpty,
+      });
+      const resMap = new Map(res.results.map((r) => [r.id, r]));
+      const updateList = (list: SteTrack[]) =>
+        list.map((tr) => {
+          const hit = resMap.get(tr.id);
+          if (!hit || !hit.ok) return tr;
+          const parts = hit.newPath.split(/[\\/]/);
+          const newFname = parts.pop() || tr.filename;
+          const newFolder = parts.join('\\');
+          return { ...tr, filePath: hit.newPath, folder: newFolder, filename: newFname };
+        });
+      setSteTracks((prev) => updateList(prev));
+      setSteBaseline((prev) => updateList(prev));
+      if (organizeBaseDir) setSteFolder(organizeBaseDir);
+      setOrganizeModalOpen(false);
+      const sideMsg = res.sidecarsMoved > 0 ? ` · 関連ファイル ${res.sidecarsMoved}件` : '';
+      const dirMsg = res.removedDirs > 0 ? ` · 空フォルダ ${res.removedDirs}件削除` : '';
+      const msg = `${res.movedCount} ファイルをフォルダ整理しました${sideMsg}${dirMsg}`;
+      setStatusMsg(msg);
+      showToast(msg, 'accurate');
+    } catch (err) {
+      showToast(`フォルダ整理失敗: ${String(err)}`, 'fault');
+    } finally {
+      setOrganizing(false);
+    }
   };
 
   const handleRenumber = () => {
@@ -2130,16 +2569,19 @@ export default function App() {
   const pathPreviewText = useMemo(() => {
     if (!sampleTrack) return '—';
     if (mode === 'ste' && 'filePath' in sampleTrack) return sampleTrack.filePath;
-    const ext = activeCodec?.extension || 'flac';
-    const base = outputBaseDir.replace(/\\+$/, '');
-    const filled = pathPattern
-      .replace(/%ALBUMARTIST%/g, sanitizePathPart(cdAlbum.albumArtist))
-      .replace(/%ALBUM%/g, sanitizePathPart(cdAlbum.album))
-      .replace(/%YEAR%/g, sanitizePathPart(cdAlbum.year))
-      .replace(/%TRACK%/g, sanitizePathPart(sampleTrack.num))
-      .replace(/%TITLE%/g, sanitizePathPart(sampleTrack.title));
-    return `${base}\\${filled}.${ext}`;
-  }, [sampleTrack, mode, activeCodec, outputBaseDir, pathPattern, cdAlbum]);
+    return buildFormattedTrackPath({
+      baseDir: outputBaseDir,
+      pattern: pathPattern,
+      extension: activeCodec?.extension || 'flac',
+      albumArtist: cdAlbum.albumArtist,
+      album: cdAlbum.album,
+      year: cdAlbum.year,
+      disc: cdAlbum.disc,
+      multiDiscMode: optMultiDiscMode,
+      trackNum: sampleTrack.num,
+      title: sampleTrack.title,
+    });
+  }, [sampleTrack, mode, activeCodec, outputBaseDir, pathPattern, cdAlbum, optMultiDiscMode]);
 
   // Formula bar values
   const activeCol = editableCols[active.c];
@@ -2498,6 +2940,14 @@ export default function App() {
               <span>ファイル名 ⇔ タグ変換</span>
             </button>
             <button
+              className="ds-btn ds-btn-subtle text-xs"
+              disabled={visibleSteRows.length === 0}
+              onClick={handleOpenOrganizeModal}
+              title="タグ情報から %ALBUMARTIST%\\%ALBUM%\\%TRACK% - %TITLE% のフォルダ階層へファイルを一括整理・移動（プレビュー確認付き）"
+            >
+              <span>フォルダ整理</span>
+            </button>
+            <button
               className="ds-btn ds-btn-subtle text-xs gap-1.5"
               disabled={visibleSteRows.length === 0 || steVerifying}
               onClick={handleVerifySteFiles}
@@ -2506,6 +2956,17 @@ export default function App() {
               {steVerifying && <span className="ds-spinner" />}
               <span>{steVerifying ? 'MD5検証中...' : 'FLAC検証 (MD5)'}</span>
             </button>
+            {optReplayGain && (
+              <button
+                className="ds-btn ds-btn-subtle text-xs gap-1.5"
+                disabled={visibleSteRows.length === 0 || steApplyingRg}
+                onClick={handleApplySteReplayGain}
+                title="metaflac --add-replay-gain で音声PCMを改変せずに音量均一化タグのみ付与します"
+              >
+                {steApplyingRg && <span className="ds-spinner" />}
+                <span>{steApplyingRg ? 'RG計算中...' : 'ReplayGain付与'}</span>
+              </button>
+            )}
             {activeSteRow && (
               <span
                 className="h-[29px] px-2 rounded-md border inline-flex items-center gap-1.5 text-[11px] ds-mono shrink-0"
@@ -2771,7 +3232,19 @@ export default function App() {
 
             <div className="grid grid-cols-3 gap-2">
               <div>
-                <label className="block text-[11px] font-medium mb-0.5" style={{ color: 'var(--ink-tertiary)' }}>Disc</label>
+                <div className="flex items-center justify-between mb-0.5">
+                  <label className="text-[11px] font-medium" style={{ color: 'var(--ink-tertiary)' }}>Disc</label>
+                  {mode === 'cd' && cdTracks.length > 0 && (
+                    <button
+                      className="text-[10px] hover:underline cursor-pointer"
+                      style={{ color: 'var(--laser)' }}
+                      onClick={handleArmNextDisc}
+                      title="現在のアルバム名・アーティスト・ジャケットを引き継いで次のDisc (例: Disc 2/2) の取り込み準備＆トレイ排出を行います"
+                    >
+                      次Discへ
+                    </button>
+                  )}
+                </div>
                 <input
                   type="text"
                   className="ds-input ds-mono text-center"
@@ -2790,6 +3263,29 @@ export default function App() {
               </div>
             </div>
 
+            {mode === 'cd' && pendingMultiDisc && (
+              <div
+                className="p-2 rounded-md border flex items-center justify-between gap-2 text-[11px]"
+                style={{ background: 'var(--laser-soft)', borderColor: 'var(--laser)', color: 'var(--laser)' }}
+              >
+                <div className="min-w-0">
+                  <div className="font-semibold ds-mono">
+                    Disc {pendingMultiDisc.nextDisc}/{pendingMultiDisc.totalDiscs} 引継ぎ待機中
+                  </div>
+                  <div className="text-[10.5px] truncate" style={{ color: 'var(--ink-secondary)' }}>
+                    次のCDを挿入すると「{pendingMultiDisc.album}」を引き継ぎます
+                  </div>
+                </div>
+                <button
+                  className="ds-btn px-1.5 h-6 text-[10.5px] shrink-0"
+                  onClick={() => setPendingMultiDisc(null)}
+                  title="引継ぎ待機を解除"
+                >
+                  解除
+                </button>
+              </div>
+            )}
+
             {/* Live Output Spec / Real File Detail + Tag Version */}
             <div className="mt-0.5 p-2 rounded-md border space-y-1.5" style={{ background: 'var(--tray-inset)', borderColor: 'var(--hairline)' }}>
               <div className="flex items-center justify-between gap-2">
@@ -2806,7 +3302,7 @@ export default function App() {
               </div>
               <div className="text-[10.5px] ds-mono leading-snug" style={{ color: 'var(--accurate)' }}>
                 {mode === 'cd'
-                  ? `${cdAudioSpecText}${optWriteCue ? ' · CUE付' : ''}`
+                  ? `${cdAudioSpecText}${optWriteCue ? ' · CUE付' : ''}${optReplayGain ? ' · RG付' : ''}`
                   : activeSteRow?.spec || 'ファイル未選択'}
               </div>
               <div className="text-[10.5px] ds-mono break-all leading-relaxed pt-1 border-t" style={{ borderColor: 'var(--hairline)', color: 'var(--ink-secondary)' }}>
@@ -2827,16 +3323,63 @@ export default function App() {
               <button className="ds-btn px-2" disabled={undoStack.length === 0} onClick={doUndo} title="元に戻す (Ctrl+Z)">↶</button>
               <button className="ds-btn px-2" disabled={redoStack.length === 0} onClick={doRedo} title="やり直す (Ctrl+Y)">↷</button>
               <div className="h-4 w-px mx-0.5" style={{ background: 'var(--hairline)' }} />
-              <button className="ds-btn" onClick={handleZenkakuToHankaku} disabled={visibleRows.length === 0}>
-                <span className="ds-mono text-[11px] px-1 rounded" style={{ background: 'var(--laser-soft)', color: 'var(--laser)' }}>Ａ→A</span>
-                <span>全角→半角</span>
-              </button>
+              <div className="relative">
+                <button
+                  className="ds-btn gap-1"
+                  disabled={visibleRows.length === 0}
+                  onClick={() => setCleanMenuOpen((v) => !v)}
+                  title="全角→半角・feat.表記統一・波ダッシュ・Instrumental括弧・英語Title Caseを一括整形"
+                >
+                  <span className="ds-mono text-[11px] px-1 rounded" style={{ background: 'var(--laser-soft)', color: 'var(--laser)' }}>Ａ→A</span>
+                  <span>文字整形 ▾</span>
+                </button>
+                {cleanMenuOpen && (
+                  <>
+                    <div className="fixed inset-0 z-20" onClick={() => setCleanMenuOpen(false)} />
+                    <div
+                      className="absolute left-0 top-full mt-1 w-64 rounded-lg border p-1.5 z-30 space-y-0.5"
+                      style={{ background: 'var(--deck)', borderColor: 'var(--hairline-strong)', boxShadow: 'var(--panel-shadow)' }}
+                    >
+                      {[
+                        { key: 'all' as const, title: 'おまかせ一括クリーニング', desc: '全角半角・feat.・〜・括弧を一発統一' },
+                        { key: 'halfwidth' as const, title: '全角英数・スペース → 半角', desc: 'Ａ→A、全角記号・スペースを半角化' },
+                        { key: 'feat' as const, title: 'feat. / ft. / Feat. → feat. 統一', desc: 'フィーチャリング表記ゆれを統一' },
+                        { key: 'wave' as const, title: '波ダッシュ(～/~) → 〜 ・余白整理', desc: '重複スペースと前後空白も除去' },
+                        { key: 'inst' as const, title: 'Instrumental / Off Vocal 括弧統一', desc: '-Instrumental- 等を (Instrumental) へ' },
+                        { key: 'titlecase' as const, title: '英語 Title Case 整形', desc: '英単語の先頭を大文字化（日本語は維持）' },
+                      ].map((item) => (
+                        <button
+                          key={item.key}
+                          className="w-full text-left px-2 py-1.5 rounded hover:bg-[var(--cell-hover)] cursor-pointer transition-colors"
+                          onClick={() => handleCleanText(item.key)}
+                        >
+                          <div className="text-[12px] font-medium" style={{ color: item.key === 'all' ? 'var(--laser)' : 'var(--ink-primary)' }}>
+                            {item.title}
+                          </div>
+                          <div className="text-[10.5px]" style={{ color: 'var(--ink-tertiary)' }}>
+                            {item.desc}
+                          </div>
+                        </button>
+                      ))}
+                    </div>
+                  </>
+                )}
+              </div>
               <button className="ds-btn" onClick={handleRenumber} disabled={visibleRows.length === 0}>
                 <span className="ds-mono text-[11px]" style={{ color: 'var(--ink-tertiary)' }}>01..</span>
                 <span>連番</span>
               </button>
               <button className="ds-btn" onClick={() => setReplaceOpen((v) => !v)} disabled={visibleRows.length === 0}>
                 <span>一括置換</span>
+              </button>
+              <button
+                className="ds-btn gap-1.5"
+                onClick={handleFetchLyrics}
+                disabled={visibleRows.length === 0 || lyricsFetching}
+                title={`LRCLIB から全曲の歌詞を一括取得します（現在: ${optLyricsSynced ? '同期歌詞 .lrc 優先' : '通常歌詞優先'} · 設定で変更可）`}
+              >
+                {lyricsFetching && <span className="ds-spinner" />}
+                <span>{lyricsFetching ? '歌詞検索中...' : '歌詞取得'}</span>
               </button>
             </div>
 
@@ -3916,6 +4459,33 @@ export default function App() {
                   />
                 </div>
                 <label className="flex items-center justify-between cursor-pointer">
+                  <span>CD挿入を自動検知して読込</span>
+                  <input type="checkbox" checked={optAutoDetectCd} onChange={(e) => setOptAutoDetectCd(e.target.checked)} className="accent-[var(--laser)]" />
+                </label>
+                <div className="flex items-center justify-between gap-2">
+                  <span>マルチディスク出力構成</span>
+                  <select
+                    className="ds-select ds-mono"
+                    value={optMultiDiscMode}
+                    onChange={(e) => setOptMultiDiscMode(e.target.value as 'subfolder' | 'prefix' | 'normal')}
+                  >
+                    <option value="subfolder">Disc 1 / Disc 2 サブフォルダ</option>
+                    <option value="prefix">同一フォルダ (1-01 連番)</option>
+                    <option value="normal">通常パターンのみ</option>
+                  </select>
+                </div>
+                <div className="flex items-center justify-between gap-2">
+                  <span>歌詞取得形式 (LRCLIB)</span>
+                  <select
+                    className="ds-select ds-mono"
+                    value={optLyricsSynced ? 'synced' : 'plain'}
+                    onChange={(e) => setOptLyricsSynced(e.target.value === 'synced')}
+                  >
+                    <option value="plain">通常歌詞（標準）</option>
+                    <option value="synced">同期歌詞 (.lrc タイムスタンプ付)</option>
+                  </select>
+                </div>
+                <label className="flex items-center justify-between cursor-pointer">
                   <span>完了時にトレイ自動排出</span>
                   <input type="checkbox" checked={optAutoEject} onChange={(e) => setOptAutoEject(e.target.checked)} className="accent-[var(--laser)]" />
                 </label>
@@ -3927,8 +4497,47 @@ export default function App() {
                   <span>AccurateRip v2 + セキュア再読込</span>
                   <input type="checkbox" checked={optAccurateRip} onChange={(e) => setOptAccurateRip(e.target.checked)} className="accent-[var(--laser)]" />
                 </label>
+                <label className="flex items-center justify-between cursor-pointer">
+                  <span>ReplayGain タグを付与 (FLAC · 既定OFF)</span>
+                  <input type="checkbox" checked={optReplayGain} onChange={(e) => setOptReplayGain(e.target.checked)} className="accent-[var(--laser)]" />
+                </label>
+                <p className="text-[10.5px] leading-relaxed m-0" style={{ color: 'var(--ink-muted)' }}>
+                  ※ ReplayGain はデフォルト無効です。有効時も音声 PCM 本体には一切触れず、metaflac により音量情報タグ（Vorbis Comment）のみ追記します。
+                </p>
                 <p className="text-[11px] leading-relaxed m-0" style={{ color: 'var(--ink-tertiary)' }}>
                   ※ 「AR不一致 + Verify ✓」は、FLAC変換自体は完全（破損ゼロ）で、別プレス盤またはドライブの Read Offset 差異によりオンラインDBとCRCが異なる状態です。
+                </p>
+              </section>
+
+              <div className="h-px" style={{ background: 'var(--hairline)' }} />
+
+              <section className="space-y-2">
+                <h3 className="text-[11.5px] font-semibold" style={{ color: 'var(--ink-tertiary)' }}>Windows エクスプローラ連携</h3>
+                <label className="flex items-center justify-between cursor-pointer gap-2">
+                  <span>フォルダ右クリック「DiscSheet でタグ編集」</span>
+                  <input
+                    type="checkbox"
+                    checked={explorerMenuEnabled}
+                    onChange={async (e) => {
+                      const next = e.target.checked;
+                      try {
+                        const actual = await setExplorerMenuEnabledApi(next);
+                        setExplorerMenuEnabled(actual);
+                        showToast(
+                          actual
+                            ? 'エクスプローラの右クリックメニューに登録しました'
+                            : 'エクスプローラの右クリックメニューから解除しました',
+                          'accurate'
+                        );
+                      } catch (err) {
+                        showToast(String(err), 'fault');
+                      }
+                    }}
+                    className="accent-[var(--laser)]"
+                  />
+                </label>
+                <p className="text-[10.5px] leading-relaxed m-0" style={{ color: 'var(--ink-muted)' }}>
+                  ※ 管理者権限不要（現在ユーザー HKCU）で安全に登録・解除できます。画面へのフォルダ／ファイル直接ドラッグ＆ドロップも常時対応しています。
                 </p>
               </section>
 
@@ -4585,6 +5194,139 @@ export default function App() {
                   </button>
                 )}
               </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* STE TAG -> FOLDER HIERARCHY ORGANIZE MODAL */}
+      {organizeModalOpen && (
+        <div className="fixed inset-0 z-40 flex items-center justify-center p-4" style={{ background: 'rgba(0,0,0,0.56)' }}>
+          <div className="w-full max-w-2xl rounded-lg border overflow-hidden" style={{ background: 'var(--deck)', borderColor: 'var(--hairline-strong)', boxShadow: 'var(--panel-shadow)' }}>
+            <div className="h-11 flex items-center justify-between px-4 border-b" style={{ borderColor: 'var(--hairline)' }}>
+              <span className="text-[13px] font-semibold">タグ → フォルダ階層 一括整理（移動プレビュー）</span>
+              <button className="ds-btn px-2" disabled={organizing} onClick={() => setOrganizeModalOpen(false)}>✕</button>
+            </div>
+            <div className="p-4 space-y-3 text-[12px]">
+              <div className="space-y-1.5">
+                <label className="block text-[11px] font-medium" style={{ color: 'var(--ink-tertiary)' }}>
+                  整理先ベースフォルダ
+                </label>
+                <div className="flex gap-1.5">
+                  <input
+                    className="ds-input ds-mono flex-1"
+                    value={organizeBaseDir}
+                    onChange={(e) => setOrganizeBaseDir(e.target.value)}
+                  />
+                  <button
+                    className="ds-btn ds-btn-subtle text-xs"
+                    onClick={async () => {
+                      const d = await pickFolderDialog('整理先ベースフォルダを選択');
+                      if (d) setOrganizeBaseDir(d);
+                    }}
+                  >
+                    参照
+                  </button>
+                </div>
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="block text-[11px] font-medium" style={{ color: 'var(--ink-tertiary)' }}>
+                  フォルダ・ファイル命名規則（%ALBUMARTIST% / %ALBUM% / %YEAR% / %DISC% / %TRACK% / %TITLE%）
+                </label>
+                <input
+                  className="ds-input ds-mono"
+                  value={organizePattern}
+                  onChange={(e) => setOrganizePattern(e.target.value)}
+                />
+              </div>
+
+              <div className="flex flex-wrap gap-4 text-[11.5px]">
+                <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={organizeMoveSidecars}
+                    onChange={(e) => setOrganizeMoveSidecars(e.target.checked)}
+                    className="accent-[var(--laser)]"
+                  />
+                  <span>folder.jpg / .cue / .log も一緒に移動</span>
+                </label>
+                <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={organizeRemoveEmpty}
+                    onChange={(e) => setOrganizeRemoveEmpty(e.target.checked)}
+                    className="accent-[var(--laser)]"
+                  />
+                  <span>空になった元フォルダを自動削除</span>
+                </label>
+              </div>
+
+              <div className="space-y-1">
+                <div className="flex items-center justify-between text-[11px]" style={{ color: 'var(--ink-tertiary)' }}>
+                  <span>移動プレビュー</span>
+                  <span className="ds-mono" style={{ color: 'var(--laser)' }}>
+                    移動対象: {organizePlanPreview.filter((p) => p.changed).length} / {organizePlanPreview.length} ファイル
+                  </span>
+                </div>
+                <div
+                  className="rounded border p-2.5 max-h-60 overflow-y-auto ds-mono text-[11px] space-y-1.5"
+                  style={{ background: 'var(--tray-inset)', borderColor: 'var(--hairline)' }}
+                >
+                  {organizePlanPreview.slice(0, 50).map((item) => (
+                    <div key={item.id} className="space-y-0.5 pb-1.5 border-b last:border-b-0 last:pb-0" style={{ borderColor: 'var(--hairline)' }}>
+                      <div className="truncate" style={{ color: 'var(--ink-tertiary)' }} title={item.originalPath}>
+                        元: {item.originalPath}
+                      </div>
+                      <div
+                        className="truncate"
+                        style={{ color: item.changed ? 'var(--accurate)' : 'var(--ink-muted)' }}
+                        title={item.targetPath}
+                      >
+                        {item.changed ? `先: ${item.targetPath}` : '（変更なし）'}
+                      </div>
+                    </div>
+                  ))}
+                  {organizePlanPreview.length > 50 && (
+                    <div className="text-[10.5px] text-center" style={{ color: 'var(--ink-tertiary)' }}>
+                      …他 {organizePlanPreview.length - 50} ファイル
+                    </div>
+                  )}
+                </div>
+              </div>
+            </div>
+            <div className="px-4 py-2.5 border-t flex justify-end gap-2" style={{ borderColor: 'var(--hairline)' }}>
+              <button className="ds-btn ds-btn-subtle text-xs" disabled={organizing} onClick={() => setOrganizeModalOpen(false)}>
+                キャンセル
+              </button>
+              <button
+                className="ds-btn ds-btn-primary h-8 text-xs px-3 gap-1.5"
+                disabled={organizing || organizePlanPreview.filter((p) => p.changed).length === 0}
+                onClick={handleRunOrganize}
+              >
+                {organizing && <span className="ds-spinner" />}
+                <span>{organizing ? '整理中...' : `一括移動を実行 (${organizePlanPreview.filter((p) => p.changed).length}件)`}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* FULL-WINDOW DRAG & DROP OVERLAY */}
+      {dragOverWindow && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center pointer-events-none"
+          style={{ background: 'rgba(10, 14, 20, 0.72)', backdropFilter: 'blur(4px)' }}
+        >
+          <div
+            className="px-8 py-6 rounded-xl border-2 border-dashed text-center space-y-1.5"
+            style={{ background: 'var(--deck)', borderColor: 'var(--laser)', boxShadow: 'var(--panel-shadow)' }}
+          >
+            <div className="text-[16px] font-semibold" style={{ color: 'var(--laser)' }}>
+              フォルダ・音楽ファイルをドロップして読み込み
+            </div>
+            <div className="text-[12px]" style={{ color: 'var(--ink-secondary)' }}>
+              FLAC / MP3 / M4A / WAV / Opus 等を自動で「フォルダタグ編集」モードで開きます
             </div>
           </div>
         </div>

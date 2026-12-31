@@ -1,0 +1,31 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.singleton.1.6.0.schema.json
+# Windows Package Manager (winget) manifest template for DiscSheet.
+# Update PackageVersion and InstallerSha256 from each GitHub Release, then submit to microsoft/winget-pkgs
+# or run: wingetcreate update masazero.DiscSheet --version <VERSION> --urls <SETUP_EXE_URL>
+
+PackageIdentifier: masazero.DiscSheet
+PackageVersion: 0.7.0
+PackageLocale: ja-JP
+Publisher: masazero
+PublisherUrl: https://github.com/masazero
+PublisherSupportUrl: https://github.com/masazero/discsheet/issues
+PackageName: DiscSheet
+PackageUrl: https://github.com/masazero/discsheet
+License: MIT
+LicenseUrl: https://github.com/masazero/discsheet/blob/main/LICENSE
+ShortDescription: モダンな Windows 向け FLAC 1.5.0 CDリッパー ＆ Excelライク タグエディタ（SuperTagEditor 代替）
+Tags:
+  - flac
+  - cd-ripper
+  - tag-editor
+  - audio
+  - music
+  - accuraterip
+Installers:
+  - Architecture: x64
+    InstallerType: nullsoft
+    Scope: user
+    InstallerUrl: https://github.com/masazero/discsheet/releases/download/v0.7.0/DiscSheet_0.7.0_x64-setup.exe
+    InstallerSha256: <REPLACE_WITH_RELEASE_SHA256>
+ManifestType: singleton
+ManifestVersion: 1.6.0

@@ -151,6 +151,19 @@ fn sanitize_path_part(s: &str) -> String {
     }
 }
 
+fn parse_disc_numbers(disc: &str) -> (u32, u32) {
+    let mut parts = disc.split('/');
+    let cur = parts
+        .next()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .unwrap_or(1);
+    let tot = parts
+        .next()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .unwrap_or(1);
+    (cur.max(1), tot.max(cur.max(1)))
+}
+
 fn resolve_output_path(
     output_base_dir: &str,
     path_pattern: &str,
@@ -158,17 +171,89 @@ fn resolve_output_path(
     album_artist: &str,
     album: &str,
     year: &str,
+    disc: &str,
+    multi_disc_mode: &str,
     num: &str,
     title: &str,
 ) -> PathBuf {
-    let rel_path = path_pattern
+    let (disc_cur, disc_tot) = parse_disc_numbers(disc);
+    let is_multi = disc_tot > 1 || disc_cur > 1;
+    let has_disc_token = path_pattern.contains("%DISC%") || path_pattern.contains("%DISCNUM%");
+
+    let effective_track = if is_multi && multi_disc_mode == "prefix" && !has_disc_token {
+        format!("{}-{}", disc_cur, sanitize_path_part(num))
+    } else {
+        sanitize_path_part(num)
+    };
+
+    let mut rel_path = path_pattern
         .replace("%ALBUMARTIST%", &sanitize_path_part(album_artist))
         .replace("%ALBUM%", &sanitize_path_part(album))
         .replace("%YEAR%", &sanitize_path_part(year))
-        .replace("%TRACK%", &sanitize_path_part(num))
+        .replace("%DISC%", &format!("Disc {}", disc_cur))
+        .replace("%DISCNUM%", &disc_cur.to_string())
+        .replace("%TRACK%", &effective_track)
         .replace("%TITLE%", &sanitize_path_part(title));
 
+    if is_multi && multi_disc_mode == "subfolder" && !has_disc_token {
+        if let Some(idx) = rel_path.rfind(['\\', '/']) {
+            let sep = &rel_path[idx..idx + 1];
+            rel_path = format!(
+                "{}{}Disc {}{}{}",
+                &rel_path[..idx],
+                sep,
+                disc_cur,
+                sep,
+                &rel_path[idx + 1..]
+            );
+        } else {
+            rel_path = format!("Disc {}\\{}", disc_cur, rel_path);
+        }
+    }
+
     PathBuf::from(output_base_dir).join(format!("{}.{}", rel_path, extension))
+}
+
+pub fn apply_replay_gain_flac(app: &AppHandle, flac_paths: &[PathBuf]) -> Result<usize, String> {
+    let valid: Vec<&PathBuf> = flac_paths
+        .iter()
+        .filter(|p| {
+            p.is_file()
+                && p.extension()
+                    .and_then(|s| s.to_str())
+                    .map(|e| e.eq_ignore_ascii_case("flac"))
+                    .unwrap_or(false)
+        })
+        .collect();
+    if valid.is_empty() {
+        return Ok(0);
+    }
+
+    let user_dir = get_user_encoders_dir();
+    let bundled_dir = bundled_encoders_dir(app);
+    let metaflac_name = if cfg!(windows) { "metaflac.exe" } else { "metaflac" };
+    let metaflac_path = find_executable(metaflac_name, &user_dir, bundled_dir.as_deref())
+        .ok_or_else(|| "metaflac.exe が見つからないため ReplayGain 計算をスキップしました".to_string())?;
+
+    let mut cmd = Command::new(&metaflac_path);
+    cmd.arg("--add-replay-gain");
+    for p in &valid {
+        cmd.arg(p);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+
+    let out = cmd
+        .output()
+        .map_err(|e| format!("metaflac 実行失敗: {}", e))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("ReplayGain 計算失敗: {}", stderr.trim()));
+    }
+    Ok(valid.len())
 }
 
 pub fn check_existing_files(req: ExistingFileCheckRequest) -> Vec<ExistingFileCheckResult> {
@@ -182,6 +267,8 @@ pub fn check_existing_files(req: ExistingFileCheckRequest) -> Vec<ExistingFileCh
                 &req.album_artist,
                 &req.album,
                 &req.year,
+                &req.disc,
+                &req.multi_disc_mode,
                 &tr.num,
                 &tr.title,
             );
@@ -406,7 +493,7 @@ pub async fn run_rip_job(
 
     let start_all = Instant::now();
     let mut log_lines = vec![
-        format!("DiscSheet 0.6.0 (Windows) — AccurateRip v2 & {} Verify Log", preset.short_name),
+        format!("DiscSheet 0.7.0 (Windows) — AccurateRip v2 & {} Verify Log", preset.short_name),
         format!("Date:      {}", Local::now().format("%Y-%m-%d %H:%M:%S")),
         format!("Drive:     {} ({}) | Read Offset: {:+} samples", req.drive_letter, req.drive_label, req.read_offset),
         format!("Album:     {} — {} ({})", req.album_artist, req.album, req.year),
@@ -421,6 +508,7 @@ pub async fn run_rip_job(
 
     let mut last_output_dir = PathBuf::from(&req.output_base_dir);
     let mut cue_entries: Vec<(String, String, String, String)> = Vec::new();
+    let mut output_paths: Vec<PathBuf> = Vec::new();
     let mut completed = 0usize;
     let mut skipped = 0usize;
 
@@ -436,6 +524,8 @@ pub async fn run_rip_job(
             &req.album_artist,
             &req.album,
             &req.year,
+            &req.disc,
+            &req.multi_disc_mode,
             &track.num,
             &track.title,
         );
@@ -452,6 +542,7 @@ pub async fn run_rip_job(
                 .map(|m| m.len() > 1024)
                 .unwrap_or(false);
         if already_exists && req.existing_policy == "skip" {
+            output_paths.push(out_path.clone());
             if let Some(fname) = out_path.file_name().and_then(|s| s.to_str()) {
                 cue_entries.push((
                     track.num.clone(),
@@ -715,7 +806,28 @@ pub async fn run_rip_job(
                 error: None,
             },
         );
+        output_paths.push(out_path);
         completed += 1;
+    }
+
+    // Optional ReplayGain metadata tags via bundled metaflac (default OFF; never modifies audio PCM)
+    let mut replay_gain_applied = false;
+    if req.add_replay_gain && preset.extension.eq_ignore_ascii_case("flac") && !output_paths.is_empty() {
+        let app_clone = app.clone();
+        let rg_paths = output_paths.clone();
+        match tokio::task::spawn_blocking(move || apply_replay_gain_flac(&app_clone, &rg_paths)).await {
+            Ok(Ok(cnt)) if cnt > 0 => {
+                replay_gain_applied = true;
+                log_lines.push(format!(
+                    "ReplayGain: Applied Track/Album Gain tags via metaflac ({} tracks; PCM untouched)",
+                    cnt
+                ));
+            }
+            Ok(Err(e)) => {
+                log_lines.push(format!("ReplayGain: Skipped ({})", e));
+            }
+            _ => {}
+        }
     }
 
     // Save folder.jpg if requested
@@ -732,7 +844,7 @@ pub async fn run_rip_job(
         cue.push_str(&format!("REM GENRE \"{}\"\r\n", req.genre));
         cue.push_str(&format!("REM DATE {}\r\n", req.year));
         cue.push_str(&format!("REM DISCID {}\r\n", req.cddb_disc_id.to_uppercase()));
-        cue.push_str("REM COMMENT \"DiscSheet 0.6.0\"\r\n");
+        cue.push_str("REM COMMENT \"DiscSheet 0.7.0\"\r\n");
         cue.push_str(&format!("PERFORMER \"{}\"\r\n", req.album_artist.replace('"', "'")));
         cue.push_str(&format!("TITLE \"{}\"\r\n", req.album.replace('"', "'")));
         for (num, title, artist, fname) in &cue_entries {
@@ -779,5 +891,6 @@ pub async fn run_rip_job(
         completed_tracks: completed,
         skipped_tracks: skipped,
         ejected,
+        replay_gain_applied,
     })
 }

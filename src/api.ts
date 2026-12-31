@@ -1,5 +1,6 @@
 import { invoke, convertFileSrc } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
+import { getCurrentWindow } from '@tauri-apps/api/window';
 import { open } from '@tauri-apps/plugin-dialog';
 import { openPath } from '@tauri-apps/plugin-opener';
 import type {
@@ -9,10 +10,15 @@ import type {
   CdTocInfo,
   CoverCandidate,
   DriveInfo,
+  DriveMediaState,
   EncoderPreset,
   ExistingFileCheckRequest,
   ExistingFileCheckResult,
+  LyricsFetchRequest,
+  LyricsFetchResult,
   MetadataCandidate,
+  OrganizeFilesRequest,
+  OrganizeFilesResponse,
   ResizedImageResult,
   RipCompleteResult,
   RipProgressEvent,
@@ -207,7 +213,7 @@ export function audioFileToSrc(filePath: string): string {
 }
 
 export async function getAppVersion(): Promise<string> {
-  if (!isTauri()) return '0.6.0';
+  if (!isTauri()) return '0.7.0';
   return invoke<string>('get_app_version');
 }
 
@@ -224,8 +230,8 @@ export async function saveUpdaterToken(token: string | null): Promise<UpdaterCon
 export async function checkForUpdates(): Promise<UpdateCheckResult> {
   if (!isTauri()) {
     return {
-      currentVersion: '0.6.0',
-      latestVersion: '0.6.0',
+      currentVersion: '0.7.0',
+      latestVersion: '0.7.0',
       hasUpdate: false,
       authRequired: false,
       releaseUrl: 'https://github.com/masazero/discsheet/releases',
@@ -235,7 +241,7 @@ export async function checkForUpdates(): Promise<UpdateCheckResult> {
       assetApiUrl: null,
       downloadUrl: null,
       assetSize: 0,
-      message: '最新バージョン (v0.6.0) を使用中です',
+      message: '最新バージョン (v0.7.0) を使用中です',
     };
   }
   return invoke<UpdateCheckResult>('check_for_updates');
@@ -260,6 +266,58 @@ export async function generateSortReadings(request: SortReadingRequest): Promise
     }));
   }
   return invoke<SortReadingResult[]>('generate_sort_readings', { request });
+}
+
+export async function fetchLyricsBatch(request: LyricsFetchRequest): Promise<LyricsFetchResult[]> {
+  if (!isTauri()) return request.items.map((it) => ({ id: it.id, lyrics: null, synced: false }));
+  return invoke<LyricsFetchResult[]>('fetch_lyrics_batch', { request });
+}
+
+export async function scanDroppedPaths(paths: string[]): Promise<SteTrack[]> {
+  if (!isTauri()) return [];
+  return invoke<SteTrack[]>('scan_dropped_paths', { paths });
+}
+
+export async function organizeFilesByTags(request: OrganizeFilesRequest): Promise<OrganizeFilesResponse> {
+  return invoke<OrganizeFilesResponse>('organize_files_by_tags', { request });
+}
+
+export async function getStartupOpenPaths(): Promise<string[]> {
+  if (!isTauri()) return [];
+  return invoke<string[]>('get_startup_open_paths');
+}
+
+export async function getExplorerMenuStatus(): Promise<boolean> {
+  if (!isTauri()) return false;
+  return invoke<boolean>('get_explorer_menu_status');
+}
+
+export async function setExplorerMenuEnabled(enabled: boolean): Promise<boolean> {
+  if (!isTauri()) return enabled;
+  return invoke<boolean>('set_explorer_menu_enabled', { enabled });
+}
+
+export async function checkDriveMediaState(driveLetter: string): Promise<DriveMediaState> {
+  if (!isTauri()) return { hasAudioCd: false, trackCount: 0, cddbDiscId: '' };
+  return invoke<DriveMediaState>('check_drive_media_state', { driveLetter });
+}
+
+export async function applyReplayGainFlac(paths: string[]): Promise<number> {
+  if (!isTauri()) return 0;
+  return invoke<number>('apply_replay_gain_flac', { paths });
+}
+
+export async function onWindowFileDrop(
+  cb: (ev: { type: 'enter' | 'over' | 'drop' | 'leave'; paths?: string[] }) => void
+): Promise<UnlistenFn> {
+  if (!isTauri()) return () => {};
+  return getCurrentWindow().onDragDropEvent((event) => {
+    const p = event.payload;
+    if (p.type === 'enter') cb({ type: 'enter', paths: p.paths });
+    else if (p.type === 'over') cb({ type: 'over' });
+    else if (p.type === 'drop') cb({ type: 'drop', paths: p.paths });
+    else cb({ type: 'leave' });
+  });
 }
 
 const LOCAL_SETTINGS_KEY = 'discsheet_settings_v1';

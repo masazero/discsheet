@@ -90,6 +90,52 @@ pub fn scan_folder_tracks(folder_path: &str) -> Result<Vec<SteTrack>, String> {
     Ok(tracks)
 }
 
+pub fn scan_paths_tracks(paths: Vec<String>) -> Result<Vec<SteTrack>, String> {
+    let mut files: Vec<PathBuf> = Vec::new();
+    for raw in paths {
+        let p = PathBuf::from(&raw);
+        if !p.exists() {
+            continue;
+        }
+        if p.is_file() {
+            let ok_ext = p
+                .extension()
+                .and_then(|s| s.to_str())
+                .map(|ext| SUPPORTED_EXTS.contains(&ext.to_ascii_lowercase().as_str()))
+                .unwrap_or(false);
+            if ok_ext && !files.contains(&p) {
+                files.push(p);
+            }
+        } else if p.is_dir() {
+            for entry in WalkDir::new(&p)
+                .follow_links(false)
+                .into_iter()
+                .filter_map(|e| e.ok())
+                .filter(|e| e.file_type().is_file())
+            {
+                let fp = entry.into_path();
+                let ok_ext = fp
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .map(|ext| SUPPORTED_EXTS.contains(&ext.to_ascii_lowercase().as_str()))
+                    .unwrap_or(false);
+                if ok_ext && !files.contains(&fp) {
+                    files.push(fp);
+                }
+            }
+        }
+    }
+
+    files.sort();
+    let mut tracks = Vec::with_capacity(files.len());
+    for (idx, path) in files.iter().enumerate() {
+        if let Ok(tr) = read_single_track(path, idx) {
+            tracks.push(tr);
+        }
+    }
+    Ok(tracks)
+}
+
 fn detect_id3v2_version(path: &Path) -> Option<String> {
     let mut f = std::fs::File::open(path).ok()?;
     let mut hdr = [0u8; 12];
