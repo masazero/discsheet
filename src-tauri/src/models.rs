@@ -343,3 +343,44 @@ pub struct AutoCoverResult {
     pub height: u32,
     pub source: String,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateCheckResult {
+    pub current_version: String,
+    pub latest_version: String,
+    pub has_update: bool,
+    pub auth_required: bool,
+    pub release_url: String,
+    pub release_notes: String,
+    pub published_at: String,
+    pub asset_name: Option<String>,
+    pub asset_api_url: Option<String>,
+    pub download_url: Option<String>,
+    pub asset_size: u64,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateInstallRequest {
+    pub asset_name: String,
+    pub asset_api_url: Option<String>,
+    pub download_url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateProgressEvent {
+    pub downloaded: u64,
+    pub total: u64,
+    pub percent: u8,
+    pub stage: String, // "downloading" | "launching"
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdaterConfigStatus {
+    pub has_token: bool,
+    pub repo: String,
+}

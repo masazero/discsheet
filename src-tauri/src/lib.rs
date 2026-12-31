@@ -5,11 +5,13 @@ mod models;
 mod offsets;
 mod preview;
 mod tags;
+mod updater;
 
 use models::{
     AudioVerifyResult, AutoCoverResult, CdPreviewResult, CdTocInfo, CoverCandidate, DriveInfo,
     EncoderPreset, ExistingFileCheckRequest, ExistingFileCheckResult, MetadataCandidate,
     ResizedImageResult, RipCompleteResult, RipRequest, SteSaveItem, SteSaveResult, SteTrack,
+    UpdateCheckResult, UpdateInstallRequest, UpdaterConfigStatus,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -17,6 +19,34 @@ use tauri::{AppHandle, State};
 use tauri_plugin_opener::OpenerExt;
 
 pub struct RipCancelState(pub Arc<AtomicBool>);
+
+#[tauri::command]
+fn get_app_version() -> String {
+    updater::current_version()
+}
+
+#[tauri::command]
+fn get_updater_config() -> UpdaterConfigStatus {
+    updater::get_config_status()
+}
+
+#[tauri::command]
+fn save_updater_token(token: Option<String>) -> Result<UpdaterConfigStatus, String> {
+    updater::save_github_token(token)
+}
+
+#[tauri::command]
+async fn check_for_updates() -> Result<UpdateCheckResult, String> {
+    updater::check_for_updates().await
+}
+
+#[tauri::command]
+async fn download_and_install_update(
+    app: AppHandle,
+    request: UpdateInstallRequest,
+) -> Result<(), String> {
+    updater::download_and_install_update(app, request).await
+}
 
 #[tauri::command]
 fn get_default_music_dir() -> String {
@@ -209,6 +239,11 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .manage(RipCancelState(Arc::new(AtomicBool::new(false))))
         .invoke_handler(tauri::generate_handler![
+            get_app_version,
+            get_updater_config,
+            save_updater_token,
+            check_for_updates,
+            download_and_install_update,
             get_default_music_dir,
             get_encoders_dir,
             list_optical_drives,

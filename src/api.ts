@@ -19,6 +19,10 @@ import type {
   SteSaveItem,
   SteSaveResult,
   SteTrack,
+  UpdateCheckResult,
+  UpdateInstallRequest,
+  UpdateProgressEvent,
+  UpdaterConfigStatus,
 } from './types';
 
 export const isTauri = () => typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
@@ -198,4 +202,49 @@ export async function onRipProgress(cb: (ev: RipProgressEvent) => void): Promise
 export function audioFileToSrc(filePath: string): string {
   if (!isTauri()) return '';
   return convertFileSrc(filePath);
+}
+
+export async function getAppVersion(): Promise<string> {
+  if (!isTauri()) return '0.4.0';
+  return invoke<string>('get_app_version');
+}
+
+export async function getUpdaterConfig(): Promise<UpdaterConfigStatus> {
+  if (!isTauri()) return { hasToken: false, repo: 'masazero/discsheet' };
+  return invoke<UpdaterConfigStatus>('get_updater_config');
+}
+
+export async function saveUpdaterToken(token: string | null): Promise<UpdaterConfigStatus> {
+  if (!isTauri()) return { hasToken: Boolean(token && token.trim()), repo: 'masazero/discsheet' };
+  return invoke<UpdaterConfigStatus>('save_updater_token', { token });
+}
+
+export async function checkForUpdates(): Promise<UpdateCheckResult> {
+  if (!isTauri()) {
+    return {
+      currentVersion: '0.4.0',
+      latestVersion: '0.4.0',
+      hasUpdate: false,
+      authRequired: false,
+      releaseUrl: 'https://github.com/masazero/discsheet/releases',
+      releaseNotes: '',
+      publishedAt: '',
+      assetName: null,
+      assetApiUrl: null,
+      downloadUrl: null,
+      assetSize: 0,
+      message: '最新バージョン (v0.4.0) を使用中です',
+    };
+  }
+  return invoke<UpdateCheckResult>('check_for_updates');
+}
+
+export async function downloadAndInstallUpdate(request: UpdateInstallRequest): Promise<void> {
+  if (!isTauri()) return;
+  await invoke('download_and_install_update', { request });
+}
+
+export async function onUpdateProgress(cb: (ev: UpdateProgressEvent) => void): Promise<UnlistenFn> {
+  if (!isTauri()) return () => {};
+  return listen<UpdateProgressEvent>('update-progress', (event) => cb(event.payload));
 }

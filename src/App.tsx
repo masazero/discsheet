@@ -4,21 +4,27 @@ import {
   autoFetchCover,
   cancelCdRip,
   checkExistingRipFiles,
+  checkForUpdates,
+  downloadAndInstallUpdate,
   ejectOpticalDrive,
   fetchCoverResized,
+  getAppVersion,
   getCdStreamUrl,
   getDefaultMusicDir,
   getEncodersDir,
+  getUpdaterConfig,
   listEncoders,
   listOpticalDrives,
   lookupCdMetadata,
   onRipProgress,
+  onUpdateProgress,
   openExternalUrl,
   openFolderInExplorer,
   pickFolderDialog,
   readCdToc,
   resizeCoverDataUrl,
   saveSteTracks,
+  saveUpdaterToken,
   scanMusicFolder,
   searchAlbumCovers,
   searchCdMetadata,
@@ -36,6 +42,9 @@ import type {
   MetadataCandidate,
   SteSaveItem,
   SteTrack,
+  UpdateCheckResult,
+  UpdateProgressEvent,
+  UpdaterConfigStatus,
 } from './types';
 import {
   formatDuration,
@@ -287,6 +296,19 @@ export default function App() {
   const [fnModalOpen, setFnModalOpen] = useState(false);
   const [fnDir, setFnDir] = useState<'to-file' | 'to-tag'>('to-file');
   const [fnFormat, setFnFormat] = useState('%TRACK% - %TITLE%');
+
+  // Software Version & Auto-Updater state
+  const [appVersion, setAppVersion] = useState<string>('0.4.0');
+  const [updaterConfig, setUpdaterConfig] = useState<UpdaterConfigStatus>({
+    hasToken: false,
+    repo: 'masazero/discsheet',
+  });
+  const [updateInfo, setUpdateInfo] = useState<UpdateCheckResult | null>(null);
+  const [updateChecking, setUpdateChecking] = useState(false);
+  const [updateInstalling, setUpdateInstalling] = useState(false);
+  const [updateProgress, setUpdateProgress] = useState<UpdateProgressEvent | null>(null);
+  const [updateModalOpen, setUpdateModalOpen] = useState(false);
+  const [githubTokenInput, setGithubTokenInput] = useState('');
 
   // Audition audio player (real HTML5 audio for local files + real-time CD HTTP streaming)
   const audioRef = useRef<HTMLAudioElement | null>(null);
@@ -709,6 +731,111 @@ export default function App() {
   useEffect(() => {
     refreshEnvironment();
   }, [refreshEnvironment]);
+
+  // Software version & GitHub Releases auto-update handlers
+  const runUpdateCheck = useCallback(
+    async (silent = false) => {
+      setUpdateChecking(true);
+      try {
+        const res = await checkForUpdates();
+        setUpdateInfo(res);
+        setAppVersion(res.currentVersion);
+        if (!silent) {
+          if (res.hasUpdate) {
+            setUpdateModalOpen(true);
+            showToast(`新しいバージョン v${res.latestVersion} が見つかりました`, 'accurate');
+          } else if (res.authRequired) {
+            showToast(res.message, 'retry');
+          } else {
+            showToast(res.message, 'accurate');
+          }
+        }
+      } catch (err) {
+        if (!silent) {
+          showToast(String(err), 'fault');
+        }
+      } finally {
+        setUpdateChecking(false);
+      }
+    },
+    [showToast]
+  );
+
+  const handleStartUpdateInstall = useCallback(async () => {
+    if (!updateInfo || !updateInfo.downloadUrl || !updateInfo.assetName) {
+      showToast('ダウンロード可能なインストーラが見つかりません', 'fault');
+      return;
+    }
+    setUpdateInstalling(true);
+    setUpdateProgress({ downloaded: 0, total: updateInfo.assetSize || 0, percent: 0, stage: 'downloading' });
+    try {
+      await downloadAndInstallUpdate({
+        assetName: updateInfo.assetName,
+        assetApiUrl: updateInfo.assetApiUrl,
+        downloadUrl: updateInfo.downloadUrl,
+      });
+    } catch (err) {
+      setUpdateInstalling(false);
+      setUpdateProgress(null);
+      showToast(`アップデート失敗: ${String(err)}`, 'fault');
+    }
+  }, [updateInfo, showToast]);
+
+  const handleSaveGithubToken = useCallback(
+    async (tokenValue: string | null) => {
+      try {
+        const st = await saveUpdaterToken(tokenValue);
+        setUpdaterConfig(st);
+        setGithubTokenInput('');
+        showToast(
+          st.hasToken ? 'GitHubトークンを保存しました。最新版を確認します...' : 'GitHubトークンをクリアしました',
+          'accurate'
+        );
+        if (st.hasToken) {
+          await runUpdateCheck(false);
+        }
+      } catch (err) {
+        showToast(String(err), 'fault');
+      }
+    },
+    [runUpdateCheck, showToast]
+  );
+
+  useEffect(() => {
+    let unlisten: (() => void) | null = null;
+    let alive = true;
+
+    getAppVersion()
+      .then((v) => {
+        if (alive && v) setAppVersion(v);
+      })
+      .catch(() => {});
+    getUpdaterConfig()
+      .then((cfg) => {
+        if (alive) setUpdaterConfig(cfg);
+      })
+      .catch(() => {});
+
+    onUpdateProgress((ev) => {
+      if (alive) setUpdateProgress(ev);
+    }).then((fn) => {
+      if (alive) unlisten = fn;
+      else fn();
+    });
+
+    // Silent background check 2 seconds after startup
+    const timer = window.setTimeout(() => {
+      if (alive) {
+        runUpdateCheck(true);
+      }
+    }, 2000);
+
+    return () => {
+      alive = false;
+      window.clearTimeout(timer);
+      if (unlisten) unlisten();
+    };
+  }, [runUpdateCheck]);
 
   // Detect already-ripped output files on disk (debounced)
   const activeCodec = encoders.find((e) => e.id === codecId) || encoders[0];
@@ -1769,13 +1896,31 @@ export default function App() {
         style={{ background: 'var(--mica-bar)', borderColor: 'var(--hairline)' }}
       >
         <div className="flex items-center gap-2.5 min-w-0">
-          <div className="flex items-center gap-2 shrink-0">
-            <svg width="18" height="18" viewBox="0 0 20 20" fill="none">
-              <circle cx="10" cy="10" r="8.25" stroke="var(--laser)" strokeWidth="1.6" />
-              <circle cx="10" cy="10" r="2.4" stroke="var(--ink-primary)" strokeWidth="1.4" />
-              <path d="M10 1.75V5.5M14.5 14.5L12 12" stroke="var(--laser)" strokeWidth="1.4" strokeLinecap="round" />
-            </svg>
+          <div className="flex items-center gap-1.5 shrink-0">
+            <img
+              src="/icon.png"
+              alt="DiscSheet"
+              className="w-5 h-5 rounded-[4px] block shrink-0"
+              draggable={false}
+            />
             <span className="text-[13px] font-semibold tracking-tight">DiscSheet</span>
+            <button
+              className="text-[10.5px] ds-mono px-1.5 py-0.5 rounded border cursor-pointer transition-colors hover:border-[var(--laser)]"
+              style={{
+                background: 'var(--tray-inset)',
+                borderColor: 'var(--hairline)',
+                color: 'var(--ink-tertiary)',
+              }}
+              title="バージョン情報・アップデート確認"
+              onClick={() => {
+                setUpdateModalOpen(true);
+                if (!updateInfo && !updateChecking) {
+                  runUpdateCheck(true);
+                }
+              }}
+            >
+              v{appVersion}
+            </button>
           </div>
 
           <div role="tablist" className="ds-seg shrink-0">
@@ -1866,6 +2011,22 @@ export default function App() {
         </div>
 
         <div className="flex items-center gap-1 shrink-0">
+          {updateInfo?.hasUpdate && (
+            <button
+              className="ds-btn text-xs gap-1 px-2.5 font-medium"
+              style={{
+                background: 'var(--accurate-soft)',
+                color: 'var(--accurate)',
+                borderColor: 'var(--accurate)',
+              }}
+              onClick={() => setUpdateModalOpen(true)}
+              title={`新しいバージョン v${updateInfo.latestVersion} が利用可能です`}
+            >
+              <span>↑</span>
+              <span className="ds-mono">v{updateInfo.latestVersion}</span>
+              <span>更新</span>
+            </button>
+          )}
           <button
             className="ds-btn w-8 px-0"
             onClick={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
@@ -3116,6 +3277,113 @@ export default function App() {
               <button className="ds-btn px-2" onClick={() => setSettingsOpen(false)}>✕</button>
             </div>
             <div className="flex-1 overflow-y-auto p-4 space-y-4 text-[12.5px]">
+              <section className="space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <h3 className="text-[11.5px] font-semibold" style={{ color: 'var(--ink-tertiary)' }}>バージョン・自動アップデート</h3>
+                  <button
+                    className="text-[11px] hover:underline cursor-pointer"
+                    style={{ color: 'var(--laser)' }}
+                    onClick={() => openExternalUrl(`https://github.com/${updaterConfig.repo}/releases`)}
+                  >
+                    GitHub Releases ↗
+                  </button>
+                </div>
+                <div
+                  className="p-2.5 rounded border space-y-2"
+                  style={{ background: 'var(--tray-inset)', borderColor: 'var(--hairline)' }}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <img src="/icon.png" alt="DiscSheet" className="w-7 h-7 rounded-[6px] shrink-0" />
+                      <div className="min-w-0">
+                        <div className="font-semibold text-[13px] leading-tight">
+                          DiscSheet <span className="ds-mono text-[12px]" style={{ color: 'var(--laser)' }}>v{appVersion}</span>
+                        </div>
+                        <div className="text-[10.5px] truncate" style={{ color: 'var(--ink-tertiary)' }}>
+                          {updateChecking
+                            ? '最新版を確認中...'
+                            : updateInfo
+                            ? updateInfo.message
+                            : '起動時に自動で最新版を確認します'}
+                        </div>
+                      </div>
+                    </div>
+                    <button
+                      className="ds-btn ds-btn-subtle text-xs shrink-0 gap-1"
+                      disabled={updateChecking || updateInstalling}
+                      onClick={() => runUpdateCheck(false)}
+                    >
+                      {updateChecking && <span className="ds-spinner" />}
+                      <span>{updateChecking ? '確認中' : '最新版を確認'}</span>
+                    </button>
+                  </div>
+
+                  {updateInfo?.hasUpdate && (
+                    <div className="flex items-center justify-between gap-2 pt-1.5 border-t" style={{ borderColor: 'var(--hairline)' }}>
+                      <span className="text-[11.5px] font-medium ds-mono" style={{ color: 'var(--accurate)' }}>
+                        v{updateInfo.latestVersion} が利用可能
+                      </span>
+                      <button
+                        className="ds-btn ds-btn-primary h-7 text-[11.5px] px-2.5"
+                        onClick={() => {
+                          setSettingsOpen(false);
+                          setUpdateModalOpen(true);
+                        }}
+                      >
+                        詳細・自動アップデート
+                      </button>
+                    </div>
+                  )}
+
+                  <div className="pt-1.5 border-t space-y-1.5" style={{ borderColor: 'var(--hairline)' }}>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px]" style={{ color: 'var(--ink-secondary)' }}>
+                        Privateリポ用 GitHubトークン（任意）
+                      </span>
+                      <span
+                        className="px-1.5 py-0.5 rounded text-[10px] ds-mono"
+                        style={{
+                          background: updaterConfig.hasToken ? 'var(--accurate-soft)' : 'var(--hairline)',
+                          color: updaterConfig.hasToken ? 'var(--accurate)' : 'var(--ink-muted)',
+                        }}
+                      >
+                        {updaterConfig.hasToken ? '設定済' : '未設定'}
+                      </span>
+                    </div>
+                    <div className="flex gap-1.5">
+                      <input
+                        type="password"
+                        className="ds-input ds-mono flex-1 text-[11.5px]"
+                        placeholder={updaterConfig.hasToken ? '新しいトークンで上書き (ghp_ / github_pat_)' : 'github_pat_... (Contents: Read)'}
+                        value={githubTokenInput}
+                        onChange={(e) => setGithubTokenInput(e.target.value)}
+                      />
+                      <button
+                        className="ds-btn ds-btn-subtle text-xs px-2.5 shrink-0"
+                        disabled={!githubTokenInput.trim()}
+                        onClick={() => handleSaveGithubToken(githubTokenInput)}
+                      >
+                        保存
+                      </button>
+                      {updaterConfig.hasToken && (
+                        <button
+                          className="ds-btn text-xs px-2 shrink-0"
+                          onClick={() => handleSaveGithubToken(null)}
+                          title="保存済みトークンを削除"
+                        >
+                          削除
+                        </button>
+                      )}
+                    </div>
+                    <p className="text-[10.5px] leading-relaxed m-0" style={{ color: 'var(--ink-muted)' }}>
+                      ※ リポジトリがPrivateの間のみ読取専用PATが必要です。Public化するとトークン未設定のまま自動更新されます。
+                    </p>
+                  </div>
+                </div>
+              </section>
+
+              <div className="h-px" style={{ background: 'var(--hairline)' }} />
+
               <section className="space-y-2">
                 <div className="flex items-center justify-between gap-2">
                   <h3 className="text-[11.5px] font-semibold" style={{ color: 'var(--ink-tertiary)' }}>エンコーダ (encoders\)</h3>
@@ -3521,6 +3789,162 @@ export default function App() {
             <div className="px-4 py-2.5 border-t flex justify-end gap-2" style={{ borderColor: 'var(--hairline)' }}>
               <button className="ds-btn ds-btn-subtle" onClick={() => { navigator.clipboard?.writeText(lastLogText); showToast('ログをコピーしました'); }}>コピー</button>
               <button className="ds-btn ds-btn-primary h-8 text-xs" onClick={() => setLogModalOpen(false)}>閉じる</button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* SOFTWARE VERSION & AUTO-UPDATE MODAL */}
+      {updateModalOpen && (
+        <div className="fixed inset-0 z-40 flex items-center justify-center p-4" style={{ background: 'rgba(0,0,0,0.56)' }}>
+          <div className="w-full max-w-lg rounded-lg border overflow-hidden" style={{ background: 'var(--deck)', borderColor: 'var(--hairline-strong)', boxShadow: 'var(--panel-shadow)' }}>
+            <div className="h-11 flex items-center justify-between px-4 border-b" style={{ borderColor: 'var(--hairline)' }}>
+              <div className="flex items-center gap-2">
+                <img src="/icon.png" alt="DiscSheet" className="w-5 h-5 rounded-[4px]" />
+                <span className="text-[13px] font-semibold">DiscSheet バージョン情報・アップデート</span>
+              </div>
+              <button className="ds-btn px-2" disabled={updateInstalling} onClick={() => setUpdateModalOpen(false)}>✕</button>
+            </div>
+            <div className="p-4 space-y-3 text-[12.5px]">
+              <div
+                className="p-3 rounded-md border flex items-center justify-between gap-3"
+                style={{ background: 'var(--tray-inset)', borderColor: 'var(--hairline)' }}
+              >
+                <div className="flex items-center gap-3 min-w-0">
+                  <img src="/icon.png" alt="DiscSheet" className="w-10 h-10 rounded-[8px] shrink-0" />
+                  <div className="min-w-0">
+                    <div className="font-semibold text-[14px]">
+                      DiscSheet <span className="ds-mono text-[13px]" style={{ color: 'var(--laser)' }}>v{appVersion}</span>
+                    </div>
+                    <div className="text-[11px]" style={{ color: 'var(--ink-tertiary)' }}>
+                      FLAC 1.5.0 CD Ripper &amp; Excel-like Tag Workbench
+                    </div>
+                  </div>
+                </div>
+                <button
+                  className="ds-btn ds-btn-subtle text-xs shrink-0 gap-1"
+                  disabled={updateChecking || updateInstalling}
+                  onClick={() => runUpdateCheck(false)}
+                >
+                  {updateChecking && <span className="ds-spinner" />}
+                  <span>{updateChecking ? '確認中...' : '再確認'}</span>
+                </button>
+              </div>
+
+              {updateChecking ? (
+                <div className="py-6 flex items-center justify-center gap-2 text-xs" style={{ color: 'var(--laser)' }}>
+                  <span className="ds-spinner" />
+                  <span>GitHub Releases の最新バージョンを確認しています...</span>
+                </div>
+              ) : updateInfo?.hasUpdate ? (
+                <div className="space-y-2.5">
+                  <div
+                    className="p-2.5 rounded-md border flex items-center justify-between gap-2"
+                    style={{ background: 'var(--accurate-soft)', borderColor: 'var(--accurate)' }}
+                  >
+                    <div className="font-semibold ds-mono text-[12.5px]" style={{ color: 'var(--accurate)' }}>
+                      v{updateInfo.currentVersion} → v{updateInfo.latestVersion}
+                    </div>
+                    {updateInfo.assetName && (
+                      <span className="text-[11px] ds-mono truncate" style={{ color: 'var(--ink-secondary)' }}>
+                        {updateInfo.assetName}
+                        {updateInfo.assetSize > 0 ? ` (${(updateInfo.assetSize / (1024 * 1024)).toFixed(1)} MB)` : ''}
+                      </span>
+                    )}
+                  </div>
+
+                  {updateInfo.releaseNotes && (
+                    <div className="space-y-1">
+                      <div className="text-[11px] font-medium" style={{ color: 'var(--ink-tertiary)' }}>リリースノート</div>
+                      <pre
+                        className="p-3 rounded border text-[11.5px] ds-mono overflow-auto max-h-48 whitespace-pre-wrap leading-relaxed m-0"
+                        style={{ background: 'var(--tray-inset)', borderColor: 'var(--hairline)', color: 'var(--ink-secondary)' }}
+                      >
+                        {updateInfo.releaseNotes}
+                      </pre>
+                    </div>
+                  )}
+
+                  {updateInstalling && updateProgress && (
+                    <div className="p-2.5 rounded border space-y-1.5" style={{ background: 'var(--tray-inset)', borderColor: 'var(--hairline)' }}>
+                      <div className="flex items-center justify-between text-[11.5px] ds-mono">
+                        <span style={{ color: 'var(--laser)' }}>
+                          {updateProgress.stage === 'launching'
+                            ? 'インストーラを起動してアプリを終了しています...'
+                            : 'インストーラをダウンロード中...'}
+                        </span>
+                        <span>
+                          {updateProgress.percent}%
+                          {updateProgress.total > 0
+                            ? ` (${(updateProgress.downloaded / (1024 * 1024)).toFixed(1)} / ${(updateProgress.total / (1024 * 1024)).toFixed(1)} MB)`
+                            : ''}
+                        </span>
+                      </div>
+                      <div className="ds-progress-track w-full h-2">
+                        <div
+                          className="ds-progress-fill h-full"
+                          style={{ width: `${updateProgress.percent}%`, background: 'var(--accurate)' }}
+                        />
+                      </div>
+                    </div>
+                  )}
+                </div>
+              ) : updateInfo?.authRequired ? (
+                <div
+                  className="p-3 rounded-md border space-y-2 text-[12px]"
+                  style={{ background: 'var(--retry-soft)', borderColor: 'var(--hairline)' }}
+                >
+                  <div className="font-semibold" style={{ color: 'var(--retry)' }}>
+                    {updateInfo.message}
+                  </div>
+                  <p className="text-[11.5px] leading-relaxed m-0" style={{ color: 'var(--ink-secondary)' }}>
+                    現在のリポジトリ ({updaterConfig.repo}) は Private のため、アプリ内から最新版を自動取得するには「設定」で読取専用の GitHub トークン (Contents: Read) を登録するか、リポジトリを Public に設定してください。
+                  </p>
+                  <div className="flex items-center gap-2 pt-1">
+                    <button
+                      className="ds-btn ds-btn-subtle text-xs"
+                      onClick={() => {
+                        setUpdateModalOpen(false);
+                        setSettingsOpen(true);
+                      }}
+                    >
+                      設定でトークンを登録する
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <div
+                  className="p-3 rounded-md border text-[12px] flex items-center gap-2"
+                  style={{ background: 'var(--accurate-soft)', borderColor: 'var(--hairline)', color: 'var(--accurate)' }}
+                >
+                  <span>✓</span>
+                  <span>{updateInfo?.message || `最新バージョン (v${appVersion}) を使用中です`}</span>
+                </div>
+              )}
+            </div>
+
+            <div className="px-4 py-2.5 border-t flex items-center justify-between gap-2" style={{ borderColor: 'var(--hairline)' }}>
+              <button
+                className="ds-btn ds-btn-subtle text-xs"
+                onClick={() => openExternalUrl(updateInfo?.releaseUrl || `https://github.com/${updaterConfig.repo}/releases`)}
+              >
+                GitHubでリリースを見る ↗
+              </button>
+              <div className="flex items-center gap-2">
+                <button className="ds-btn ds-btn-subtle text-xs" disabled={updateInstalling} onClick={() => setUpdateModalOpen(false)}>
+                  閉じる
+                </button>
+                {updateInfo?.hasUpdate && updateInfo.downloadUrl && (
+                  <button
+                    className="ds-btn ds-btn-primary h-8 text-xs px-3 gap-1.5"
+                    disabled={updateInstalling}
+                    onClick={handleStartUpdateInstall}
+                  >
+                    {updateInstalling && <span className="ds-spinner" />}
+                    <span>{updateInstalling ? 'アップデート中...' : '今すぐ自動アップデート'}</span>
+                  </button>
+                )}
+              </div>
             </div>
           </div>
         </div>

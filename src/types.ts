@@ -274,3 +274,36 @@ export interface SteSaveResult {
   tagFormat: string | null;
   error: string | null;
 }
+
+export interface UpdateCheckResult {
+  currentVersion: string;
+  latestVersion: string;
+  hasUpdate: boolean;
+  authRequired: boolean;
+  releaseUrl: string;
+  releaseNotes: string;
+  publishedAt: string;
+  assetName: string | null;
+  assetApiUrl: string | null;
+  downloadUrl: string | null;
+  assetSize: number;
+  message: string;
+}
+
+export interface UpdateInstallRequest {
+  assetName: string;
+  assetApiUrl: string | null;
+  downloadUrl: string;
+}
+
+export interface UpdateProgressEvent {
+  downloaded: number;
+  total: number;
+  percent: number;
+  stage: 'downloading' | 'launching';
+}
+
+export interface UpdaterConfigStatus {
+  hasToken: boolean;
+  repo: string;
+}
