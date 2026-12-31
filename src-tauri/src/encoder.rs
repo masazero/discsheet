@@ -323,6 +323,9 @@ pub async fn run_rip_job(
             .collect();
 
         let mut cmd = Command::new(&exe_path);
+        if let Some(exe_dir) = Path::new(&exe_path).parent() {
+            cmd.current_dir(exe_dir);
+        }
         cmd.args(&args)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())

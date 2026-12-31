@@ -23,16 +23,18 @@ jobs:
       - name: Setup Rust stable
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Download official FLAC 1.5.0 Win64 binary
+      - name: Download official FLAC 1.5.0 Win64 binaries & DLLs
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path src-tauri/resources/encoders | Out-Null
           Invoke-WebRequest -Uri "https://github.com/xiph/flac/releases/download/1.5.0/flac-1.5.0-win.zip" -OutFile flac-win.zip
           Expand-Archive -Path flac-win.zip -DestinationPath flac-tmp -Force
-          $flac = Get-ChildItem -Path flac-tmp -Recurse -Filter flac.exe | Where-Object { $_.FullName -match 'Win64' } | Select-Object -First 1
-          $metaflac = Get-ChildItem -Path flac-tmp -Recurse -Filter metaflac.exe | Where-Object { $_.FullName -match 'Win64' } | Select-Object -First 1
-          if ($flac) { Copy-Item $flac.FullName "src-tauri/resources/encoders/flac.exe" -Force }
-          if ($metaflac) { Copy-Item $metaflac.FullName "src-tauri/resources/encoders/metaflac.exe" -Force }
+          $win64Dir = Get-ChildItem -Path flac-tmp -Recurse -Directory | Where-Object { $_.Name -eq 'Win64' } | Select-Object -First 1
+          if (-not $win64Dir) { throw "Win64 directory not found in flac-1.5.0-win.zip" }
+          Copy-Item (Join-Path $win64Dir.FullName "*") "src-tauri/resources/encoders/" -Force
+          Get-ChildItem "src-tauri/resources/encoders/"
+          & "src-tauri/resources/encoders/flac.exe" --version
+          if ($LASTEXITCODE -ne 0) { throw "flac.exe smoke test failed with exit code $LASTEXITCODE" }
 
       - name: Install frontend dependencies
         run: npm ci
