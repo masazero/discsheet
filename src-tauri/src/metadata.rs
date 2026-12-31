@@ -4,14 +4,18 @@ use reqwest::Client;
 use serde_json::Value;
 use std::time::Duration;
 
-const USER_AGENT: &str = "DiscSheet/0.1.2 (https://github.com/masazero/discsheet)";
+const USER_AGENT: &str = "DiscSheet/0.1.3 (https://github.com/masazero/discsheet)";
 
-fn http_client() -> Result<Client, String> {
+fn http_client_timeout(secs: u64) -> Result<Client, String> {
     Client::builder()
         .user_agent(USER_AGENT)
-        .timeout(Duration::from_secs(12))
+        .timeout(Duration::from_secs(secs))
         .build()
         .map_err(|e| e.to_string())
+}
+
+fn http_client() -> Result<Client, String> {
+    http_client_timeout(7)
 }
 
 fn fmt_ms(ms: u64) -> String {
@@ -164,7 +168,7 @@ async fn lookup_cddb_http(
     source_label: &str,
     toc: &CdTocInfo,
 ) -> Result<Option<MetadataCandidate>, String> {
-    let client = http_client()?;
+    let client = http_client_timeout(4)?;
     let offsets: Vec<String> = toc.tracks.iter().map(|t| (t.start_lba + 150).to_string()).collect();
     let total_secs = (toc.leadout_lba + 150) / 75;
     let query_cmd = format!(

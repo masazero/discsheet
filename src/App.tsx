@@ -96,13 +96,17 @@ export default function App() {
   const [toc, setToc] = useState<CdTocInfo | null>(null);
   const [dbCandidates, setDbCandidates] = useState<MetadataCandidate[]>([]);
   const [activeCandIdx, setActiveCandIdx] = useState<number>(0);
-  const [cdLoading, setCdLoading] = useState(false);
+  const [cdPhase, setCdPhase] = useState<
+    'detecting_drives' | 'reading_toc' | 'looking_up_cddb' | 'matched' | 'not_found' | 'no_disc' | 'error'
+  >('detecting_drives');
+  const cdLoading = cdPhase === 'detecting_drives' || cdPhase === 'reading_toc' || cdPhase === 'looking_up_cddb';
 
   const [cdAlbum, setCdAlbum] = useState<AlbumMeta>(EMPTY_ALBUM);
   const [cdTracks, setCdTracks] = useState<CdTrackRow[]>([]);
   const [cdBaseline, setCdBaseline] = useState<CdTrackRow[]>([]);
   const [cdCoverUrl, setCdCoverUrl] = useState<string | null>(null);
-  const [cdCoverMeta, setCdCoverMeta] = useState<string>('ジャケット未設定');
+  const [cdCoverMeta, setCdCoverMeta] = useState<string>('待機中');
+  const [coverFetching, setCoverFetching] = useState(false);
 
   // STE (Folder Tag Editor) state
   const [steFolder, setSteFolder] = useState<string>('');
@@ -405,6 +409,7 @@ export default function App() {
       setCdTracks(merged);
       setCdBaseline(merged.map((t) => ({ ...t })));
 
+      setCoverFetching(true);
       setCdCoverMeta('ジャケット自動取得中...');
       try {
         const res = await autoFetchCover({
@@ -423,6 +428,8 @@ export default function App() {
         }
       } catch {
         setCdCoverMeta('未検出（「ジャケ検索」/ Ctrl+V可）');
+      } finally {
+        setCoverFetching(false);
       }
     },
     [optCoverMaxDim]
@@ -432,7 +439,11 @@ export default function App() {
   const scanDrive = useCallback(
     async (driveLetter: string) => {
       if (!driveLetter) return;
-      setCdLoading(true);
+      setCdPhase('reading_toc');
+      setDbCandidates([]);
+      setCdCoverUrl(null);
+      setCoverFetching(false);
+      setCdCoverMeta('CD読込中...');
       setStatusMsg('CDのTOCを読み込み中...');
       try {
         const tocInfo = await readCdToc(driveLetter);
@@ -457,30 +468,38 @@ export default function App() {
         }));
         setCdTracks(initialRows);
         setCdBaseline(initialRows.map((t) => ({ ...t })));
-        setCdCoverUrl(null);
-        setCdCoverMeta('ジャケット検索中...');
 
+        setCdPhase('looking_up_cddb');
+        setCoverFetching(true);
+        setCdCoverMeta('CDDB照合後に自動取得...');
         setStatusMsg('MusicBrainz / freedb日本語 / GnuDB を並列照合中...');
+
         const cands = await lookupCdMetadata(tocInfo);
         setDbCandidates(cands);
         setActiveCandIdx(0);
         if (cands.length > 0) {
+          setCdPhase('matched');
+          setStatusMsg(`${cands[0].sourceLabel} から取得完了（ジャケット確認中...）`);
           await applyCandidate(cands[0], tocInfo);
           setStatusMsg(`${cands[0].sourceLabel} からメタデータを取得しました`);
           showToast(`${cands[0].sourceLabel} から ${cands[0].tracks.length} 曲のタグを取得しました`, 'accurate');
         } else {
+          setCoverFetching(false);
+          setCdPhase('not_found');
           setCdCoverMeta('未検出（「規格品番 / iTunes検索」をお試しください）');
           setStatusMsg('TOC一致候補なし — 規格品番 / iTunes検索で補完できます');
           showToast('TOC未登録のCDです。「規格品番 / iTunes検索」から取得できます', 'retry');
         }
       } catch (err) {
+        setCoverFetching(false);
         setToc(null);
         setCdTracks([]);
         setCdBaseline([]);
         setDbCandidates([]);
-        setStatusMsg(String(err));
-      } finally {
-        setCdLoading(false);
+        const msg = String(err);
+        setCdPhase(msg.includes('未挿入') || msg.includes('挿入されていない') ? 'no_disc' : 'error');
+        setCdCoverMeta('CD未挿入');
+        setStatusMsg(msg);
       }
     },
     [applyCandidate, showToast]
@@ -488,26 +507,41 @@ export default function App() {
 
   // Refresh optical drives & encoders on startup
   const refreshEnvironment = useCallback(async () => {
-    const [musicDir, encDir, encList, drvList] = await Promise.all([
-      getDefaultMusicDir(),
-      getEncodersDir(),
-      listEncoders(),
-      listOpticalDrives(),
-    ]);
-    setOutputBaseDir(musicDir);
-    setEncodersDir(encDir);
-    setEncoders(encList);
-    setDrives(drvList);
+    setCdPhase('detecting_drives');
+    setStatusMsg('光学ドライブとエンコーダを確認中...');
+    try {
+      const [musicDir, encDir, encList, drvList] = await Promise.all([
+        getDefaultMusicDir(),
+        getEncodersDir(),
+        listEncoders(),
+        listOpticalDrives(),
+      ]);
+      setOutputBaseDir(musicDir);
+      setEncodersDir(encDir);
+      setEncoders(encList);
+      setDrives(drvList);
 
-    const firstAvail = encList.find((e) => e.available);
-    if (firstAvail) setCodecId(firstAvail.id);
+      const firstAvail = encList.find((e) => e.available);
+      if (firstAvail) setCodecId(firstAvail.id);
 
-    const withCd = drvList.find((d) => d.hasAudioCd) || drvList[0];
-    if (withCd) {
-      setSelectedDrive(withCd.letter);
-      if (withCd.hasAudioCd) {
-        await scanDrive(withCd.letter);
+      const withCd = drvList.find((d) => d.hasAudioCd) || drvList[0];
+      if (withCd) {
+        setSelectedDrive(withCd.letter);
+        if (withCd.hasAudioCd) {
+          await scanDrive(withCd.letter);
+        } else {
+          setCdPhase('no_disc');
+          setCdCoverMeta('CD未挿入');
+          setStatusMsg('音楽CDを光学ドライブに挿入して「再読込」を押してください');
+        }
+      } else {
+        setCdPhase('no_disc');
+        setCdCoverMeta('光学ドライブ未検出');
+        setStatusMsg('光学ドライブが検出されませんでした');
       }
+    } catch (err) {
+      setCdPhase('error');
+      setStatusMsg(String(err));
     }
   }, [scanDrive]);
 
@@ -1181,7 +1215,11 @@ export default function App() {
                 }}
               >
                 {drives.length === 0 ? (
-                  <option value="">光学ドライブ未検出（CDドライブを接続して再読込）</option>
+                  <option value="">
+                    {cdPhase === 'detecting_drives'
+                      ? '光学ドライブを確認中...'
+                      : '光学ドライブ未検出（CDドライブを接続して再読込）'}
+                  </option>
                 ) : (
                   drives.map((d) => (
                     <option key={d.letter} value={d.letter}>
@@ -1191,11 +1229,12 @@ export default function App() {
                 )}
               </select>
               <button
-                className="ds-btn ds-btn-subtle text-xs"
+                className="ds-btn ds-btn-subtle text-xs gap-1.5"
                 onClick={() => (selectedDrive ? scanDrive(selectedDrive) : refreshEnvironment())}
                 disabled={cdLoading}
               >
-                <span>{cdLoading ? '読込中...' : '再読込'}</span>
+                {cdLoading && <span className="ds-spinner" />}
+                <span>{cdLoading ? '取得中...' : '再読込'}</span>
               </button>
               <button
                 className="ds-btn text-xs hidden lg:inline-flex"
@@ -1252,7 +1291,22 @@ export default function App() {
             <span className="text-[11.5px] font-medium shrink-0" style={{ color: 'var(--ink-tertiary)' }}>
               CDDB候補:
             </span>
-            {dbCandidates.length > 0 ? (
+            {cdPhase === 'detecting_drives' ? (
+              <span className="inline-flex items-center gap-1.5 text-[11.5px] ds-mono" style={{ color: 'var(--laser)' }}>
+                <span className="ds-spinner" />
+                <span>光学ドライブを確認中...</span>
+              </span>
+            ) : cdPhase === 'reading_toc' ? (
+              <span className="inline-flex items-center gap-1.5 text-[11.5px] ds-mono" style={{ color: 'var(--laser)' }}>
+                <span className="ds-spinner" />
+                <span>CDのTOCを読み込み中...</span>
+              </span>
+            ) : cdPhase === 'looking_up_cddb' ? (
+              <span className="inline-flex items-center gap-1.5 text-[11.5px] ds-mono" style={{ color: 'var(--laser)' }}>
+                <span className="ds-spinner" />
+                <span>CDDB照合中 (MusicBrainz / freedb / GnuDB)...</span>
+              </span>
+            ) : dbCandidates.length > 0 ? (
               <div role="tablist" className="ds-seg">
                 {dbCandidates.map((cand, idx) => (
                   <button
@@ -1273,9 +1327,19 @@ export default function App() {
                   </button>
                 ))}
               </div>
+            ) : cdPhase === 'not_found' ? (
+              <span className="inline-flex items-center gap-1.5 text-[11.5px] ds-mono" style={{ color: 'var(--retry)' }}>
+                <span className="w-1.5 h-1.5 rounded-full" style={{ background: 'var(--retry)' }} />
+                <span>TOC一致なし（手動検索で取得可）</span>
+              </span>
+            ) : cdPhase === 'error' ? (
+              <span className="inline-flex items-center gap-1.5 text-[11.5px] ds-mono" style={{ color: 'var(--fault)' }}>
+                <span className="w-1.5 h-1.5 rounded-full" style={{ background: 'var(--fault)' }} />
+                <span>読込エラー</span>
+              </span>
             ) : (
               <span className="text-[11.5px] ds-mono" style={{ color: 'var(--ink-muted)' }}>
-                {toc ? 'TOC未登録' : 'CD未挿入'}
+                CD未挿入
               </span>
             )}
 
@@ -1404,6 +1468,19 @@ export default function App() {
             >
               {activeCoverUrl ? (
                 <img src={activeCoverUrl} alt="Album Cover" className="w-full h-full object-cover block" />
+              ) : mode === 'cd' && (coverFetching || cdLoading) ? (
+                <div className="flex flex-col items-center justify-center gap-2 text-center px-3" style={{ color: 'var(--laser)' }}>
+                  <span className="ds-spinner ds-spinner-lg" />
+                  <div className="text-xs font-medium">
+                    {cdPhase === 'detecting_drives'
+                      ? 'ドライブ確認中...'
+                      : cdPhase === 'reading_toc'
+                      ? 'TOC読込中...'
+                      : cdPhase === 'looking_up_cddb'
+                      ? 'CDDB照合中...'
+                      : 'ジャケット取得中...'}
+                  </div>
+                </div>
               ) : (
                 <div className="text-center px-3" style={{ color: 'var(--ink-muted)' }}>
                   <div className="text-xs font-medium">No Artwork</div>
@@ -1667,6 +1744,58 @@ export default function App() {
             </div>
           )}
 
+          {/* CD Fetch Progress & Status Banners */}
+          {mode === 'cd' && (cdLoading || coverFetching) && (
+            <div className="ds-indeterminate shrink-0" />
+          )}
+          {mode === 'cd' && cdPhase === 'looking_up_cddb' && (
+            <div
+              className="shrink-0 flex items-center justify-between gap-2 px-3 py-1.5 border-b text-[12px]"
+              style={{ background: 'var(--laser-soft)', borderColor: 'var(--hairline)', color: 'var(--laser)' }}
+            >
+              <div className="flex items-center gap-2 min-w-0">
+                <span className="ds-spinner shrink-0" />
+                <span className="truncate font-medium">
+                  MusicBrainz・freedb日本語・GnuDB から曲名とジャケットを照合中...
+                </span>
+              </div>
+              <span className="text-[11px] ds-mono shrink-0 opacity-80">自動取得</span>
+            </div>
+          )}
+          {mode === 'cd' && cdPhase === 'not_found' && (
+            <div
+              className="shrink-0 flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 border-b text-[12px]"
+              style={{ background: 'var(--retry-soft)', borderColor: 'var(--hairline)', color: 'var(--retry)' }}
+            >
+              <div className="flex items-center gap-2 min-w-0">
+                <span className="w-1.5 h-1.5 rounded-full shrink-0" style={{ background: 'var(--retry)' }} />
+                <span className="truncate font-medium">
+                  このCDはCDDBに未登録でした（トラック名を手入力するか、規格品番 / iTunes で検索できます）
+                </span>
+              </div>
+              <button
+                className="ds-btn ds-btn-subtle text-xs h-6 shrink-0"
+                onClick={() => {
+                  setManualQuery(cdAlbum.catalog || cdAlbum.album);
+                  setSearchModalOpen(true);
+                }}
+              >
+                規格品番 / iTunes で検索
+              </button>
+            </div>
+          )}
+          {mode === 'cd' && cdPhase === 'error' && statusMsg && (
+            <div
+              className="shrink-0 flex items-center justify-between gap-2 px-3 py-1.5 border-b text-[12px]"
+              style={{ background: 'var(--fault-soft)', borderColor: 'var(--hairline)', color: 'var(--fault)' }}
+            >
+              <div className="flex items-center gap-2 min-w-0">
+                <span className="w-1.5 h-1.5 rounded-full shrink-0" style={{ background: 'var(--fault)' }} />
+                <span className="truncate font-medium">{statusMsg}</span>
+              </div>
+            </div>
+          )}
+
           {/* Spreadsheet Grid */}
           <div
             ref={gridWrapRef}
@@ -1676,30 +1805,46 @@ export default function App() {
           >
             {visibleRows.length === 0 ? (
               <div className="h-full flex flex-col items-center justify-center gap-3 p-8 text-center">
-                <div className="text-[15px] font-semibold" style={{ color: 'var(--ink-primary)' }}>
-                  {mode === 'cd' ? '音楽CDが読み込まれていません' : 'フォルダが選択されていません'}
-                </div>
-                <p className="text-[12.5px] max-w-md m-0 leading-relaxed" style={{ color: 'var(--ink-secondary)' }}>
-                  {mode === 'cd'
-                    ? '光学ドライブに音楽CDを挿入して「再読込」を押すと、MusicBrainz・freedb日本語・GnuDBから自動で曲名とジャケットを取得します。'
-                    : '「フォルダを開く」から既存のFLAC・MP3・M4Aフォルダを選ぶと、Excel感覚でタグとファイル名を一括編集できます。'}
-                </p>
-                <div className="flex items-center gap-2 mt-1">
-                  {mode === 'cd' ? (
-                    <>
-                      <button className="ds-btn ds-btn-primary" onClick={() => (selectedDrive ? scanDrive(selectedDrive) : refreshEnvironment())}>
-                        ドライブを再スキャン
-                      </button>
-                      <button className="ds-btn ds-btn-subtle h-[33px]" onClick={() => setMode('ste')}>
-                        フォルダタグ編集モードへ
-                      </button>
-                    </>
-                  ) : (
-                    <button className="ds-btn ds-btn-primary" onClick={handleOpenSteFolder}>
-                      音楽フォルダを開く...
-                    </button>
-                  )}
-                </div>
+                {mode === 'cd' && (cdPhase === 'detecting_drives' || cdPhase === 'reading_toc') ? (
+                  <>
+                    <span className="ds-spinner ds-spinner-lg" />
+                    <div className="text-[15px] font-semibold" style={{ color: 'var(--ink-primary)' }}>
+                      {cdPhase === 'detecting_drives'
+                        ? '光学ドライブを確認しています...'
+                        : 'CDのTOCを読み込んでいます...'}
+                    </div>
+                    <p className="text-[12.5px] max-w-md m-0 leading-relaxed" style={{ color: 'var(--ink-secondary)' }}>
+                      音楽CDを検出すると、MusicBrainz・freedb日本語・GnuDB から自動で曲名とジャケットを取得します。
+                    </p>
+                  </>
+                ) : (
+                  <>
+                    <div className="text-[15px] font-semibold" style={{ color: 'var(--ink-primary)' }}>
+                      {mode === 'cd' ? '音楽CDが読み込まれていません' : 'フォルダが選択されていません'}
+                    </div>
+                    <p className="text-[12.5px] max-w-md m-0 leading-relaxed" style={{ color: 'var(--ink-secondary)' }}>
+                      {mode === 'cd'
+                        ? '光学ドライブに音楽CDを挿入して「再読込」を押すと、MusicBrainz・freedb日本語・GnuDBから自動で曲名とジャケットを取得します。'
+                        : '「フォルダを開く」から既存のFLAC・MP3・M4Aフォルダを選ぶと、Excel感覚でタグとファイル名を一括編集できます。'}
+                    </p>
+                    <div className="flex items-center gap-2 mt-1">
+                      {mode === 'cd' ? (
+                        <>
+                          <button className="ds-btn ds-btn-primary" onClick={() => (selectedDrive ? scanDrive(selectedDrive) : refreshEnvironment())}>
+                            ドライブを再スキャン
+                          </button>
+                          <button className="ds-btn ds-btn-subtle h-[33px]" onClick={() => setMode('ste')}>
+                            フォルダタグ編集モードへ
+                          </button>
+                        </>
+                      ) : (
+                        <button className="ds-btn ds-btn-primary" onClick={handleOpenSteFolder}>
+                          音楽フォルダを開く...
+                        </button>
+                      )}
+                    </div>
+                  </>
+                )}
               </div>
             ) : (
               <table className="ds-table">
@@ -2032,7 +2177,14 @@ export default function App() {
             </span>
           </span>
           <span className="hidden sm:inline" style={{ color: 'var(--hairline-strong)' }}>|</span>
-          <span className="ds-mono truncate" style={{ color: 'var(--laser)' }}>{statusMsg || (activeCodec?.name ?? 'FLAC 1.5')}</span>
+          <span className="inline-flex items-center gap-1.5 min-w-0 truncate">
+            {((mode === 'cd' && (cdLoading || coverFetching)) || steSaving) && (
+              <span className="ds-spinner shrink-0" />
+            )}
+            <span className="ds-mono truncate" style={{ color: 'var(--laser)' }}>
+              {statusMsg || (activeCodec?.name ?? 'FLAC 1.5')}
+            </span>
+          </span>
         </div>
         <div className="flex items-center gap-3 shrink-0 ds-mono">
           <span style={{ color: 'var(--ink-tertiary)' }}>
@@ -2188,8 +2340,13 @@ export default function App() {
                     className="w-full text-left p-2.5 rounded-md border flex items-center justify-between gap-3 cursor-pointer"
                     style={{ background: 'var(--tray-inset)', borderColor: 'var(--hairline)' }}
                     onClick={async () => {
-                      await applyCandidate(m, toc);
+                      setCdPhase('matched');
+                      setDbCandidates((prev) => (prev.length === 0 ? [m] : prev));
+                      setActiveCandIdx(0);
                       setSearchModalOpen(false);
+                      setStatusMsg(`${m.sourceLabel} から「${m.album}」を適用中（ジャケット確認中...）`);
+                      await applyCandidate(m, toc);
+                      setStatusMsg(`${m.sourceLabel} から「${m.album}」を適用しました`);
                       showToast(`${m.sourceLabel} から「${m.album}」を適用しました`, 'accurate');
                     }}
                   >
@@ -2220,7 +2377,10 @@ export default function App() {
             </div>
             <div className="p-4">
               {coverLoading ? (
-                <div className="py-10 text-center text-xs" style={{ color: 'var(--ink-tertiary)' }}>高画質ジャケットを検索中...</div>
+                <div className="py-10 flex flex-col items-center justify-center gap-2.5 text-center text-xs" style={{ color: 'var(--laser)' }}>
+                  <span className="ds-spinner ds-spinner-lg" />
+                  <span>高画質ジャケットを検索中...</span>
+                </div>
               ) : coverCandidates.length === 0 ? (
                 <div className="py-10 text-center text-xs" style={{ color: 'var(--ink-tertiary)' }}>候補が見つかりませんでした（画像を直接ドロップまたは Ctrl+V で貼付できます）</div>
               ) : (

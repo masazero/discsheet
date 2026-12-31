@@ -413,3 +413,52 @@ html, body, #root {
   background: var(--ink-tertiary);
   background-clip: content-box;
 }
+
+@keyframes ds-spin {
+  to { transform: rotate(360deg); }
+}
+
+@keyframes ds-indeterminate {
+  0% { transform: translateX(-100%); }
+  100% { transform: translateX(350%); }
+}
+
+.ds-spinner {
+  display: inline-block;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  border: 2px solid var(--hairline-strong);
+  border-top-color: var(--laser);
+  animation: ds-spin 700ms linear infinite;
+  flex-shrink: 0;
+}
+
+.ds-spinner-lg {
+  width: 22px;
+  height: 22px;
+  border-width: 2.5px;
+}
+
+.ds-indeterminate {
+  position: relative;
+  height: 2px;
+  width: 100%;
+  overflow: hidden;
+  background: var(--hairline-soft);
+}
+
+.ds-indeterminate::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  width: 30%;
+  background: var(--laser);
+  animation: ds-indeterminate 1.2s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ds-spinner, .ds-indeterminate::after {
+    animation: none;
+  }
+}
