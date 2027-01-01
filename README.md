@@ -28,25 +28,23 @@
   &nbsp;·&nbsp;
   <a href="#主な機能">主な機能</a>
   &nbsp;·&nbsp;
-  <a href="#セキュリティと未署名インストーラについて">セキュリティについて</a>
+  <a href="#セキュリティとコード署名・プライバシーポリシー">セキュリティ・コード署名</a>
   &nbsp;·&nbsp;
   <a href="#english-overview">English Overview</a>
 </p>
 
 ---
 
-<!--
-  📸 スクリーンショットを追加する場合：
-  docs/screenshots/ に以下のファイル名で実機スクショを配置し、下のコメントを外してください。
+<p align="center">
+  <img src="docs/screenshots/cd-ripper.png" alt="DiscSheet CDリッピング ＆ Excelライク タグ編集画面" width="900" />
+</p>
 
+<details>
+<summary>設定・エンコーダプラグイン画面を見る</summary>
 <p align="center">
-  <img src="docs/screenshots/cd-ripper.png" alt="DiscSheet CDリッピング画面" width="880" />
+  <img src="docs/screenshots/settings-plugins.png" alt="DiscSheet 設定・エンコーダプラグイン画面" width="900" />
 </p>
-<p align="center">
-  <img src="docs/screenshots/ste-editor.png" alt="DiscSheet Excelライク タグ編集画面" width="435" />
-  <img src="docs/screenshots/drive-diagnostics.png" alt="光学ドライブ診断・Read Offset自動検出" width="435" />
-</p>
--->
+</details>
 
 ## なぜ DiscSheet？
 
@@ -103,10 +101,11 @@
 1. [Releases ページ](https://github.com/masazero/discsheet/releases/latest) から **`DiscSheet_x.x.x_x64-setup.exe`**（おすすめ / NSIS）または **`.msi`** をダウンロードして実行します。
 2. インストール完了後はアプリ右上の更新ボタンからワンクリックで最新版へアップデートできます。
 
-## セキュリティと未署名インストーラについて
+## セキュリティとコード署名・プライバシーポリシー
 
 - **公開ソースコード ＆ GitHub Actions クラウド自動ビルド**：配布しているインストーラはすべて本リポジトリの公開ソースコードから [GitHub Actions (`build-windows.yml`)](.github/workflows/build-windows.yml) 上で自動ビルド・アップロードされており、ローカル環境での改変は入っていません。各リリースの SHA-256 ハッシュも GitHub Releases 上で確認できます。
-- **Windows SmartScreen の表示について**：現在は個人開発の無料 OSS であり商用 EV コード署名証明書を付けていないため、初回実行時に「Windows によって PC が保護されました」と表示される場合があります。内容をご確認のうえ **「詳細情報」→「実行」** で続行してください（気になる方は下の「自分でビルドする」手順からご自身の PC でソースコードから直接ビルドすることもできます）。
+- **コード署名・プライバシーポリシー**：詳細は [CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md) をご覧ください（テレメトリ・個人情報収集ゼロ／OSS 無料コード署名プログラム SignPath Foundation 申請準備中）。
+- **Windows SmartScreen の表示について**：署名反映前のリリースでは初回実行時に「Windows によって PC が保護されました」と表示される場合があります。内容をご確認のうえ **「詳細情報」→「実行」** で続行してください（気になる方は下の「自分でビルドする」手順からご自身の PC でソースコードから直接ビルドすることもできます）。
 
 ## 開発・自分でビルドする
 
@@ -128,7 +127,7 @@ npm run tauri build
 - **Zero-Config Bit-Perfect CD Ripping**: Native Win32 CD-DA extraction (`IOCTL_CDROM_RAW_READ`), **AccurateRip v1/v2 + cross-pressing offset verification**, strict adjacent-sector Read Offset extraction, **1-click Drive Read Offset Auto-Calibration** (via AccurateRip frame-450 offset CRC), cache-defeat secure retries, independent **FLAC 1.5.0 `--verify`**, Blue Book **CD-Extra / multisession Session 1** strict reading (`IOCTL_CDROM_READ_TOC_EX`), and persistent rip history that survives auto-eject.
 - **Full Multi-DB Metadata & Artwork**: Parallel lookup across **MusicBrainz** (with genres, labels, composer/lyricist/arranger work & recording relations), **freedb JP**, **GnuDB**, and **iTunes**, with automatic cross-DB hybrid enrichment and built-in Cover Art Archive / iTunes / Web image picker.
 - **Excel-like Tag Workbench**: Recursive batch editing for FLAC, MP3, M4A (ALAC/AAC), Opus, Ogg, WAV, AIFF, WavPack, and APE with spreadsheet shortcuts (`Ctrl+Enter`, multi-cell paste, autofill, undo/redo), tag-version compatibility matrix (`Vorbis / ID3v2.3 / ID3v2.4 / MP4 / APEv2`), LRCLIB batch lyrics, filename ↔ tag converter, and tag-to-folder organizer.
-- **Open Source & Transparent Builds**: MIT-licensed; every Windows `.exe` / `.msi` release is built directly from this repository on GitHub Actions. Download the latest release from [GitHub Releases](https://github.com/masazero/discsheet/releases/latest).
+- **Open Source, Privacy & Code Signing Policy**: Strictly MIT-licensed with zero telemetry or personal data collection. Every Windows `.exe` / `.msi` release is built directly from this public repository on GitHub Actions. See [CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md) for our code signing & privacy policy, and download the latest release from [GitHub Releases](https://github.com/masazero/discsheet/releases/latest).
 
 ---
 
