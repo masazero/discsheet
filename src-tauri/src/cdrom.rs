@@ -112,9 +112,22 @@ mod platform {
 
     const DRIVE_CDROM_TYPE: u32 = 5;
     const IOCTL_CDROM_READ_TOC: u32 = 0x00024000;
+    const IOCTL_CDROM_READ_TOC_EX: u32 = 0x00024054;
     const IOCTL_CDROM_RAW_READ: u32 = 0x0002403E;
     const IOCTL_SCSI_PASS_THROUGH_DIRECT: u32 = 0x0004D014;
     const SCSI_IOCTL_DATA_IN: u8 = 1;
+    // Standard Blue Book (CD-Extra / Multisession) Lead-Out (6750) + Lead-In (4500) + Pregap (150) = 11400 sectors (2:32)
+    const MULTISESSION_GAP_SECTORS: u32 = 11_400;
+
+    #[repr(C)]
+    #[derive(Copy, Clone, Default)]
+    struct CdromReadTocEx {
+        // Bitfield in ntddcdrm.h: Format (bits 0..3), Reserved1 (bits 4..6), Msf (bit 7)
+        format_and_msf: u8,
+        session_track: u8,
+        reserved2: u8,
+        reserved3: u8,
+    }
 
     #[repr(C)]
     #[derive(Copy, Clone, Default)]
@@ -193,6 +206,9 @@ mod platform {
         rw_subchannel: Option<bool>,
         isrc_supported: Option<bool>,
         upc_supported: Option<bool>,
+        multi_session_supported: Option<bool>,
+        cd_text_supported: Option<bool>,
+        full_toc_supported: Option<bool>,
         current_media: String,
         supported_media: Vec<String>,
     }
@@ -401,6 +417,7 @@ mod platform {
                 let page = &page_buf[off..];
                 let r_caps = page[2];
                 let w_caps = page[3];
+                let multi_flags = page[4];
                 let cdda_flags = page[5];
                 let mech_flags = page[6];
 
@@ -420,6 +437,8 @@ mod platform {
                     push_media("DVD-RAM");
                 }
 
+                // MMC-3/MMC-6 Mode Page 0x2A byte 4 bit 6 = Multi-Session support (CD-Extra / Multisession)
+                caps.multi_session_supported = Some((multi_flags & 0x40) != 0);
                 caps.cdda_supported = Some((cdda_flags & 0x01) != 0);
                 caps.accurate_stream = Some((cdda_flags & 0x02) != 0);
                 caps.rw_subchannel = Some((cdda_flags & 0x04) != 0);
@@ -482,6 +501,28 @@ mod platform {
             }
         }
 
+        // 3. SCSI GET CONFIGURATION (0x46) — Feature 0x001E (CD Read: CD-Text, C2, DAP)
+        let mut cdread_buf = [0u8; 32];
+        let cdb_cdread = [0x46, 0x02, 0x00, 0x1E, 0x00, 0x00, 0x00, 0x00, 0x20, 0x00];
+        if scsi_read_cmd(handle, &cdb_cdread, &mut cdread_buf)
+            && cdread_buf[8] == 0x00
+            && cdread_buf[9] == 0x1E
+            && cdread_buf[11] >= 1
+        {
+            let flags = cdread_buf[12];
+            caps.cd_text_supported = Some((flags & 0x01) != 0);
+            if caps.c2_pointers.is_none() {
+                caps.c2_pointers = Some((flags & 0x02) != 0);
+            }
+        } else if caps.cd_text_supported.is_none() {
+            caps.cd_text_supported = caps.rw_subchannel;
+        }
+
+        // 4. Probe Full TOC (IOCTL_CDROM_READ_TOC_EX Format 0x02) when a disc is inserted
+        if has_audio_cd {
+            caps.full_toc_supported = Some(query_full_toc(handle).is_some());
+        }
+
         if caps.current_media.is_empty() {
             caps.current_media = if has_audio_cd {
                 "音楽CD".to_string()
@@ -492,6 +533,68 @@ mod platform {
 
         caps.supported_media = media_list;
         caps
+    }
+
+    struct FullTocSummary {
+        session_count: u8,
+        session1_leadout_lba: Option<u32>,
+    }
+
+    /// Query Windows IOCTL_CDROM_READ_TOC_EX (Format 0x02 = Full TOC, MSF=1) to obtain exact
+    /// session count and Session 1's true Lead-Out LBA (point 0xA2) per Blue Book / CD-Extra spec.
+    fn query_full_toc(handle: HANDLE) -> Option<FullTocSummary> {
+        let req = CdromReadTocEx {
+            format_and_msf: 0x02 | 0x80, // CDROM_READ_TOC_EX_FORMAT_FULL_TOC (2) | Msf (bit 7)
+            session_track: 0,
+            reserved2: 0,
+            reserved3: 0,
+        };
+        let mut out_buf = vec![0u8; 4096];
+        let mut returned: u32 = 0;
+        let ok = unsafe {
+            DeviceIoControl(
+                handle,
+                IOCTL_CDROM_READ_TOC_EX,
+                &req as *const _ as *const _,
+                std::mem::size_of::<CdromReadTocEx>() as u32,
+                out_buf.as_mut_ptr() as *mut _,
+                out_buf.len() as u32,
+                &mut returned,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 || returned < 15 {
+            return None;
+        }
+        let data_len = u16::from_be_bytes([out_buf[0], out_buf[1]]) as usize;
+        let total_bytes = (data_len + 2).min(returned as usize).min(out_buf.len());
+        if total_bytes < 15 {
+            return None;
+        }
+        let first_sess = out_buf[2].max(1);
+        let last_sess = out_buf[3].max(first_sess);
+        let session_count = last_sess.saturating_sub(first_sess).saturating_add(1);
+
+        let mut session1_leadout_lba: Option<u32> = None;
+        let mut off = 4usize;
+        while off + 11 <= total_bytes {
+            let sess = out_buf[off];
+            let adr = (out_buf[off + 1] >> 4) & 0x0F;
+            let point = out_buf[off + 3];
+            if sess == 1 && adr == 1 && point == 0xA2 {
+                let m = out_buf[off + 8] as u32;
+                let s = out_buf[off + 9] as u32;
+                let f = out_buf[off + 10] as u32;
+                session1_leadout_lba = Some(((m * 60 + s) * 75 + f).saturating_sub(150));
+                break;
+            }
+            off += 11;
+        }
+
+        Some(FullTocSummary {
+            session_count,
+            session1_leadout_lba,
+        })
     }
 
     fn msf_to_lba(addr: [u8; 4]) -> u32 {
@@ -558,6 +661,9 @@ mod platform {
                     rw_subchannel: caps.rw_subchannel,
                     isrc_supported: caps.isrc_supported,
                     upc_supported: caps.upc_supported,
+                    multi_session_supported: caps.multi_session_supported,
+                    cd_text_supported: caps.cd_text_supported,
+                    full_toc_supported: caps.full_toc_supported,
                     current_media: caps.current_media,
                     supported_media: caps.supported_media,
                     has_audio_cd,
@@ -573,6 +679,7 @@ mod platform {
     pub fn read_toc(drive_letter: &str) -> Result<CdTocInfo, String> {
         let handle = open_drive_handle(drive_letter)?;
         let drive_label = query_drive_model(handle, drive_letter);
+        let full_toc = query_full_toc(handle);
         let mut toc = CdromToc {
             length: [0; 2],
             first_track: 0,
@@ -603,45 +710,99 @@ mod platform {
             return Err("有効なトラックが見つかりませんでした".to_string());
         }
 
-        let leadout_lba = msf_to_lba(toc.track_data[count].address);
-        let mut audio_starts = Vec::new();
-        let mut tracks = Vec::new();
-
+        let raw_leadout_lba = msf_to_lba(toc.track_data[count].address);
+        let mut raw_entries: Vec<(u8, u32, bool)> = Vec::with_capacity(count);
         for i in 0..count {
             let td = toc.track_data[i];
             let is_audio = (td.control_adr & 0x04) == 0;
             let start_lba = msf_to_lba(td.address);
-            let next_lba = msf_to_lba(toc.track_data[i + 1].address);
-            let length_sectors = next_lba.saturating_sub(start_lba);
-            let duration_sec = length_sectors / SECTORS_PER_SECOND;
-            if is_audio {
-                audio_starts.push(start_lba);
+            raw_entries.push((td.track_number, start_lba, is_audio));
+        }
+
+        let data_track_count = raw_entries.iter().filter(|&&(_, _, a)| !a).count() as u8;
+        let audio_count = raw_entries.iter().filter(|&&(_, _, a)| a).count();
+        if audio_count == 0 {
+            return Err("オーディオトラックが含まれていません（データCD）".to_string());
+        }
+
+        // Determine Session 1's exact audio Lead-Out (Blue Book / CD-Extra standard):
+        // 1) Prefer exact Session 1 Point 0xA2 from Full TOC when multisession (session_count > 1)
+        // 2) Fallback: if an audio track is immediately followed by a data track, subtract the
+        //    standard 11,400-sector Blue Book multisession gap (2m32s) so we never read into Session 2!
+        let mut session_count = full_toc.as_ref().map(|f| f.session_count).unwrap_or(1);
+        let last_audio_idx = raw_entries.iter().rposition(|&(_, _, a)| a).unwrap_or(0);
+        let has_trailing_data = last_audio_idx + 1 < raw_entries.len() && !raw_entries[last_audio_idx + 1].2;
+
+        if has_trailing_data && session_count == 1 {
+            // Check if the gap looks like a standard multisession CD-Extra even if Full TOC wasn't supported
+            let last_audio_start = raw_entries[last_audio_idx].1;
+            let next_data_start = raw_entries[last_audio_idx + 1].1;
+            if next_data_start > last_audio_start.saturating_add(MULTISESSION_GAP_SECTORS) {
+                session_count = 2;
             }
-            tracks.push(CdTrackToc {
-                track_number: td.track_number,
+        }
+
+        let is_multisession = session_count > 1 || data_track_count > 0;
+        let audio_leadout_lba = if let Some(s1_lo) = full_toc.as_ref().and_then(|f| f.session1_leadout_lba) {
+            if session_count > 1 && s1_lo > raw_entries[last_audio_idx].1 {
+                s1_lo
+            } else {
+                raw_leadout_lba
+            }
+        } else if has_trailing_data && session_count > 1 {
+            let next_data_start = raw_entries[last_audio_idx + 1].1;
+            next_data_start.saturating_sub(MULTISESSION_GAP_SECTORS)
+        } else {
+            raw_leadout_lba
+        };
+
+        let mut audio_starts = Vec::with_capacity(audio_count);
+        let mut audio_only = Vec::with_capacity(audio_count);
+
+        for i in 0..count {
+            let (track_number, start_lba, is_audio) = raw_entries[i];
+            if !is_audio {
+                continue;
+            }
+            let next_boundary = if i == last_audio_idx && (session_count > 1 || has_trailing_data) {
+                audio_leadout_lba
+            } else if i + 1 < count {
+                raw_entries[i + 1].1
+            } else {
+                raw_leadout_lba
+            };
+            let length_sectors = next_boundary.saturating_sub(start_lba);
+            let duration_sec = length_sectors / SECTORS_PER_SECOND;
+            audio_starts.push(start_lba);
+            audio_only.push(CdTrackToc {
+                track_number,
                 start_lba,
                 length_sectors,
                 duration_sec,
                 duration_str: format_duration_sec(duration_sec),
-                is_audio,
+                is_audio: true,
             });
         }
 
-        let audio_only: Vec<CdTrackToc> = tracks.into_iter().filter(|t| t.is_audio).collect();
-        if audio_only.is_empty() {
-            return Err("オーディオトラックが含まれていません（データCD）".to_string());
-        }
+        let first_audio_track = audio_only.first().map(|t| t.track_number).unwrap_or(toc.first_track);
+        let last_audio_track = audio_only.last().map(|t| t.track_number).unwrap_or(toc.last_track);
 
-        let cddb_disc_id = compute_cddb_disc_id(&audio_starts, leadout_lba);
-        let mb_disc_id = compute_mb_disc_id(
-            toc.first_track,
-            audio_only.last().map(|t| t.track_number).unwrap_or(toc.last_track),
-            leadout_lba,
-            &audio_starts,
-        );
-        let (ar_id1, ar_id2) = compute_accuraterip_ids(&audio_starts, leadout_lba);
+        // MusicBrainz & AccurateRip require Session 1's audio leadout for CD-Extra / Multisession discs!
+        let cddb_disc_id = compute_cddb_disc_id(&audio_starts, audio_leadout_lba);
+        let mb_disc_id = compute_mb_disc_id(first_audio_track, last_audio_track, audio_leadout_lba, &audio_starts);
+        let (ar_id1, ar_id2) = compute_accuraterip_ids(&audio_starts, audio_leadout_lba);
         let total_duration_sec = audio_only.iter().map(|t| t.duration_sec).sum();
         let (read_offset, offset_verified) = lookup_drive_offset(&drive_label);
+
+        let disc_type_label = if session_count > 1 && data_track_count > 0 {
+            "CD-Extra / マルチセッション".to_string()
+        } else if session_count > 1 {
+            "マルチセッション CD".to_string()
+        } else if data_track_count > 0 {
+            "Mixed Mode CD (データ併載)".to_string()
+        } else {
+            "Audio CD (CD-DA)".to_string()
+        };
 
         Ok(CdTocInfo {
             drive_letter: drive_letter.to_string(),
@@ -653,7 +814,11 @@ mod platform {
             ar_id1,
             ar_id2,
             total_duration_sec,
-            leadout_lba,
+            leadout_lba: audio_leadout_lba,
+            is_multisession,
+            session_count,
+            data_track_count,
+            disc_type_label,
             tracks: audio_only,
         })
     }

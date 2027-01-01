@@ -213,7 +213,7 @@ export function audioFileToSrc(filePath: string): string {
 }
 
 export async function getAppVersion(): Promise<string> {
-  if (!isTauri()) return '0.7.0';
+  if (!isTauri()) return '0.7.1';
   return invoke<string>('get_app_version');
 }
 
@@ -230,8 +230,8 @@ export async function saveUpdaterToken(token: string | null): Promise<UpdaterCon
 export async function checkForUpdates(): Promise<UpdateCheckResult> {
   if (!isTauri()) {
     return {
-      currentVersion: '0.7.0',
-      latestVersion: '0.7.0',
+      currentVersion: '0.7.1',
+      latestVersion: '0.7.1',
       hasUpdate: false,
       authRequired: false,
       releaseUrl: 'https://github.com/masazero/discsheet/releases',
@@ -241,7 +241,7 @@ export async function checkForUpdates(): Promise<UpdateCheckResult> {
       assetApiUrl: null,
       downloadUrl: null,
       assetSize: 0,
-      message: '最新バージョン (v0.7.0) を使用中です',
+      message: '最新バージョン (v0.7.1) を使用中です',
     };
   }
   return invoke<UpdateCheckResult>('check_for_updates');

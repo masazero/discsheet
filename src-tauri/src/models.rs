@@ -21,6 +21,12 @@ pub struct DriveInfo {
     pub rw_subchannel: Option<bool>,
     pub isrc_supported: Option<bool>,
     pub upc_supported: Option<bool>,
+    #[serde(default)]
+    pub multi_session_supported: Option<bool>,
+    #[serde(default)]
+    pub cd_text_supported: Option<bool>,
+    #[serde(default)]
+    pub full_toc_supported: Option<bool>,
     pub current_media: String, // e.g. "CD-ROM (音楽CD)", "CD-R", "メディア未挿入"
     pub supported_media: Vec<String>,
     pub has_audio_cd: bool,
@@ -53,6 +59,14 @@ pub struct CdTocInfo {
     pub ar_id2: u32,
     pub total_duration_sec: u32,
     pub leadout_lba: u32,
+    #[serde(default)]
+    pub is_multisession: bool,
+    #[serde(default)]
+    pub session_count: u8,
+    #[serde(default)]
+    pub data_track_count: u8,
+    #[serde(default)]
+    pub disc_type_label: String, // "Audio CD (CD-DA)" | "CD-Extra / マルチセッション" | "Mixed Mode CD (データ併載)"
     pub tracks: Vec<CdTrackToc>,
 }
 

@@ -433,7 +433,7 @@ export default function App() {
   const [organizing, setOrganizing] = useState(false);
 
   // Software Version & Auto-Updater state
-  const [appVersion, setAppVersion] = useState<string>('0.7.0');
+  const [appVersion, setAppVersion] = useState<string>('0.7.1');
   const [updaterConfig, setUpdaterConfig] = useState<UpdaterConfigStatus>({
     hasToken: false,
     repo: 'masazero/discsheet',
@@ -2851,6 +2851,23 @@ export default function App() {
             >
               <span>規格品番 / iTunes検索</span>
             </button>
+            {toc?.isMultisession && (
+              <button
+                className="h-[29px] px-2 rounded-md border inline-flex items-center gap-1.5 text-[11px] ds-mono cursor-pointer shrink-0"
+                style={{
+                  background: 'var(--accurate-soft)',
+                  borderColor: 'var(--accurate)',
+                  color: 'var(--accurate)',
+                }}
+                onClick={() => setDriveModalOpen(true)}
+                title={`${toc.discTypeLabel || 'CD-Extra / マルチセッション'} を自動検知しました。Session 1 の音楽トラックのみを厳密な Lead-Out 範囲で読み込み、データトラックを安全に除外します（クリックでドライブ診断を表示）`}
+              >
+                <span>{toc.discTypeLabel || 'CD-Extra'}</span>
+                <span className="opacity-80">
+                  (S1:{toc.tracks.length}曲{(toc.dataTrackCount ?? 0) > 0 ? ` · データ${toc.dataTrackCount}除外` : ''})
+                </span>
+              </button>
+            )}
           </div>
 
           <div className="flex flex-wrap items-center gap-2 shrink-0">
@@ -4925,21 +4942,98 @@ export default function App() {
                 </div>
               </div>
 
-              {/* CD-DA Extraction Capabilities (SCSI Mode Page 0x2A) */}
+              {/* CD-DA & Multi-Session / CD-Extra Capabilities (SCSI Mode Page 0x2A + GET CONFIGURATION) */}
               <div className="p-2.5 rounded-md border space-y-2" style={{ background: 'var(--tray-inset)', borderColor: 'var(--hairline)' }}>
                 <div className="text-[11px] font-semibold" style={{ color: 'var(--ink-tertiary)' }}>
-                  CD-DA 抽出・精度機能 (SCSI MMC Mode Page 0x2A)
+                  CD-DA / マルチセッション (CD-Extra) 対応診断 (SCSI MMC)
                 </div>
+
+                {/* Overall Multi-Session / CD-DA Diagnostic Summary */}
+                {(() => {
+                  const msOk = activeDriveObj.multiSessionSupported === true;
+                  const cddaOk = activeDriveObj.cddaSupported !== false;
+                  const asOk = activeDriveObj.accurateStream === true;
+                  const known =
+                    activeDriveObj.multiSessionSupported !== null &&
+                    activeDriveObj.multiSessionSupported !== undefined;
+                  const summary = !known
+                    ? 'SCSI 機能情報を取得中、または OS 制限により一部未取得です（通常の CD-DA 読込は動作します）'
+                    : msOk && cddaOk && asOk
+                    ? '✓ CD-Extra / マルチセッション盤の Session 1 CD-DA 領域を正確に読み込み可能なドライブです'
+                    : msOk && cddaOk
+                    ? '✓ マルチセッション / CD-Extra の CD-DA 読込に対応しています'
+                    : '△ マルチセッション対応フラグが非対応となっています（通常の単一セッション音楽 CD は読込可能）';
+                  const tone = !known
+                    ? { bg: 'var(--hairline-soft)', fg: 'var(--ink-secondary)' }
+                    : msOk && cddaOk
+                    ? { bg: 'var(--accurate-soft)', fg: 'var(--accurate)' }
+                    : { bg: 'var(--retry-soft)', fg: 'var(--retry)' };
+                  return (
+                    <div
+                      className="px-2.5 py-1.5 rounded text-[11px] leading-relaxed"
+                      style={{ background: tone.bg, color: tone.fg }}
+                    >
+                      {summary}
+                    </div>
+                  );
+                })()}
+
                 <div className="grid grid-cols-2 sm:grid-cols-3 gap-1.5 ds-mono text-[11px]">
                   {[
-                    { label: 'Accurate Stream', val: activeDriveObj.accurateStream, tip: 'CDDA 読込時にジッタ補正なしで正確なストリーム位置を維持できる機能' },
-                    { label: 'C2 エラーポインタ', val: activeDriveObj.c2Pointers, tip: 'ドライブ側で読み取りエラー箇所をハードウェア検出して通知する機能' },
-                    { label: 'CD-DA デジタル抽出', val: activeDriveObj.cddaSupported, tip: 'オーディオCDのデジタルPCM読み出しコマンド対応' },
-                    { label: 'R-W サブチャンネル', val: activeDriveObj.rwSubchannel, tip: 'CD-Text やサブコード情報の読み出し対応' },
-                    { label: 'ISRC 読取', val: activeDriveObj.isrcSupported, tip: 'トラック固有の国際標準レコーディングコード読取対応' },
-                    { label: 'UPC / MCN 読取', val: activeDriveObj.upcSupported, tip: 'ディスクのメディアカタログ番号読取対応' },
+                    {
+                      label: 'マルチセッション (CD-Extra)',
+                      val: activeDriveObj.multiSessionSupported,
+                      tip: 'Blue Book (CD-Extra) 等のマルチセッション盤で Session 1 の音楽領域とデータ領域を分離して認識する機能',
+                    },
+                    {
+                      label: 'Full TOC (S1厳密取得)',
+                      val: activeDriveObj.fullTocSupported,
+                      tip: 'IOCTL_CDROM_READ_TOC_EX (Format 0x02) により第1セッションの正確な Lead-Out を取得できるか（CD挿入時に判定・未対応時は 11400 セクタ規約で自動補正）',
+                    },
+                    {
+                      label: 'CD-DA デジタル抽出',
+                      val: activeDriveObj.cddaSupported,
+                      tip: 'オーディオCDのデジタルPCM読み出しコマンド対応',
+                    },
+                    {
+                      label: 'Accurate Stream',
+                      val: activeDriveObj.accurateStream,
+                      tip: 'CDDA 読込時にジッタ補正なしで正確なストリーム位置を維持できる機能',
+                    },
+                    {
+                      label: 'C2 エラーポインタ',
+                      val: activeDriveObj.c2Pointers,
+                      tip: 'ドライブ側で読み取りエラー箇所をハードウェア検出して通知する機能',
+                    },
+                    {
+                      label: 'CD-Text 読取',
+                      val: activeDriveObj.cdTextSupported,
+                      tip: 'SCSI Feature 0x001E: CD 盤面の CD-Text メタデータ読取対応',
+                    },
+                    {
+                      label: 'R-W サブチャンネル',
+                      val: activeDriveObj.rwSubchannel,
+                      tip: 'サブコード情報の読み出し対応',
+                    },
+                    {
+                      label: 'ISRC 読取',
+                      val: activeDriveObj.isrcSupported,
+                      tip: 'トラック固有の国際標準レコーディングコード読取対応',
+                    },
+                    {
+                      label: 'UPC / MCN 読取',
+                      val: activeDriveObj.upcSupported,
+                      tip: 'ディスクのメディアカタログ番号読取対応',
+                    },
                   ].map((cap) => {
-                    const text = cap.val === true ? '対応 ✓' : cap.val === false ? '非対応' : '未取得';
+                    const text =
+                      cap.val === true
+                        ? '対応 ✓'
+                        : cap.val === false
+                        ? '非対応'
+                        : cap.label.startsWith('Full TOC') && !activeDriveObj.hasAudioCd
+                        ? 'CD未挿入'
+                        : '未取得';
                     const tone =
                       cap.val === true
                         ? { bg: 'var(--accurate-soft)', fg: 'var(--accurate)' }
@@ -4985,11 +5079,27 @@ export default function App() {
 
               {toc && (
                 <div className="p-2.5 rounded-md border space-y-1 ds-mono text-[11px]" style={{ background: 'var(--tray-inset)', borderColor: 'var(--hairline)', color: 'var(--ink-secondary)' }}>
-                  <div className="text-[10.5px] font-semibold" style={{ color: 'var(--ink-tertiary)' }}>挿入中ディスク識別子</div>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[10.5px] font-semibold" style={{ color: 'var(--ink-tertiary)' }}>挿入中ディスク構造・識別子</span>
+                    <span
+                      className="px-1.5 py-0.5 rounded text-[10px]"
+                      style={{
+                        background: toc.isMultisession ? 'var(--accurate-soft)' : 'var(--laser-soft)',
+                        color: toc.isMultisession ? 'var(--accurate)' : 'var(--laser)',
+                      }}
+                    >
+                      {toc.discTypeLabel || 'Audio CD (CD-DA)'}
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap gap-x-4 gap-y-0.5">
+                    <span>セッション数: {toc.sessionCount || 1}</span>
+                    <span>音楽トラック: {toc.tracks.length}曲</span>
+                    <span>データトラック: {toc.dataTrackCount || 0}件{(toc.dataTrackCount ?? 0) > 0 ? ' (自動除外)' : ''}</span>
+                  </div>
                   <div className="flex flex-wrap gap-x-4 gap-y-0.5">
                     <span>CDDB ID: {toc.cddbDiscId}</span>
                     <span>MB DiscID: {toc.mbDiscId}</span>
-                    <span>Leadout LBA: {toc.leadoutLba}</span>
+                    <span>Session 1 Leadout LBA: {toc.leadoutLba}</span>
                   </div>
                 </div>
               )}
@@ -5014,7 +5124,7 @@ export default function App() {
                       `Bus: ${activeDriveObj.busType || '-'} | Mechanism: ${activeDriveObj.loadingMechanism || '-'} | Buffer: ${activeDriveObj.bufferKb || 0} KB`,
                       `Max Read Speed: ${activeDriveObj.maxReadSpeedX || 0}x (${activeDriveObj.maxReadSpeedKbps || 0} KB/s)`,
                       `AccurateRip Offset: ${activeDriveObj.readOffset >= 0 ? '+' : ''}${activeDriveObj.readOffset} (${activeDriveObj.offsetVerified ? 'DB Verified' : 'Default'})`,
-                      `Features: AccurateStream=${activeDriveObj.accurateStream}, C2=${activeDriveObj.c2Pointers}, CD-DA=${activeDriveObj.cddaSupported}, R-W=${activeDriveObj.rwSubchannel}, ISRC=${activeDriveObj.isrcSupported}, UPC=${activeDriveObj.upcSupported}`,
+                      `Features: MultiSession=${activeDriveObj.multiSessionSupported}, FullTOC=${activeDriveObj.fullTocSupported}, AccurateStream=${activeDriveObj.accurateStream}, C2=${activeDriveObj.c2Pointers}, CD-DA=${activeDriveObj.cddaSupported}, CD-Text=${activeDriveObj.cdTextSupported}, R-W=${activeDriveObj.rwSubchannel}, ISRC=${activeDriveObj.isrcSupported}, UPC=${activeDriveObj.upcSupported}`,
                       `Current Media: ${activeDriveObj.currentMedia || '-'}`,
                       `Supported Media: ${(activeDriveObj.supportedMedia || []).join(', ') || '-'}`,
                     ];

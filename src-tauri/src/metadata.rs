@@ -4,7 +4,7 @@ use reqwest::Client;
 use serde_json::Value;
 use std::time::Duration;
 
-const USER_AGENT: &str = "DiscSheet/0.7.0 (https://github.com/masazero/discsheet)";
+const USER_AGENT: &str = "DiscSheet/0.7.1 (https://github.com/masazero/discsheet)";
 
 fn http_client_timeout(secs: u64) -> Result<Client, String> {
     Client::builder()

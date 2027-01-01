@@ -564,7 +564,7 @@ pub async fn generate_sort_readings(req: SortReadingRequest) -> Result<Vec<SortR
 
         if !unique_terms.is_empty() {
             if let Ok(client) = Client::builder()
-                .user_agent("DiscSheet/0.7.0 (https://github.com/masazero/discsheet)")
+                .user_agent("DiscSheet/0.7.1 (https://github.com/masazero/discsheet)")
                 .timeout(Duration::from_secs(4))
                 .build()
             {

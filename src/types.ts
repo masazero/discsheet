@@ -17,6 +17,9 @@ export interface DriveInfo {
   rwSubchannel?: boolean | null;
   isrcSupported?: boolean | null;
   upcSupported?: boolean | null;
+  multiSessionSupported?: boolean | null;
+  cdTextSupported?: boolean | null;
+  fullTocSupported?: boolean | null;
   currentMedia?: string;
   supportedMedia?: string[];
   hasAudioCd: boolean;
@@ -45,6 +48,10 @@ export interface CdTocInfo {
   arId2: number;
   totalDurationSec: number;
   leadoutLba: number;
+  isMultisession?: boolean;
+  sessionCount?: number;
+  dataTrackCount?: number;
+  discTypeLabel?: string;
   tracks: CdTrackToc[];
 }
 
