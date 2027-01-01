@@ -8,6 +8,7 @@ on:
 
 permissions:
   contents: write
+  actions: read
 
 jobs:
   build-windows:
@@ -39,13 +40,92 @@ jobs:
       - name: Install frontend dependencies
         run: npm ci
 
+      - name: Read app version
+        id: meta
+        shell: pwsh
+        run: |
+          $conf = Get-Content -Raw "src-tauri/tauri.conf.json" | ConvertFrom-Json
+          $version = $conf.version
+          if (-not $version) { throw "Could not read version from src-tauri/tauri.conf.json" }
+          echo "version=$version" >> $env:GITHUB_OUTPUT
+
       - name: Build Tauri Windows installers (NSIS & MSI)
-        uses: tauri-apps/tauri-action@v0
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: npm run tauri -- build --bundles nsis,msi
+
+      - name: Stage Windows installers
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path release-assets | Out-Null
+          $nsis = Get-ChildItem "src-tauri/target/release/bundle/nsis/*-setup.exe" -ErrorAction SilentlyContinue
+          $msi  = Get-ChildItem "src-tauri/target/release/bundle/msi/*.msi" -ErrorAction SilentlyContinue
+          if (-not $nsis -and -not $msi) {
+            throw "No NSIS or MSI installers found in src-tauri/target/release/bundle/"
+          }
+          foreach ($f in @($nsis) + @($msi)) {
+            if ($f) { Copy-Item $f.FullName "release-assets/" -Force }
+          }
+          Get-ChildItem "release-assets/"
+
+      - name: Upload unsigned installers as workflow artifact
+        id: unsigned-installers
+        uses: actions/upload-artifact@v4
         with:
-          args: --bundles nsis,msi
-          tagName: v__VERSION__
-          releaseName: 'DiscSheet v__VERSION__'
-          releaseBody: 'Windows 10/11 (x64) インストーラー（公式 FLAC 1.5.0 同梱・NSIS / MSI）'
-          releaseDraft: false
+          name: discsheet-windows-installers
+          path: release-assets/
+          retention-days: 14
+
+      - name: Sign Windows installers with SignPath Foundation
+        if: vars.SIGNPATH_ENABLED == 'true'
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG || 'discsheet' }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG || 'release-signing' }}
+          github-artifact-id: ${{ steps.unsigned-installers.outputs.artifact-id }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 1800
+          output-artifact-directory: signed-installers
+
+      - name: Replace release assets with signed installers & verify signatures
+        if: vars.SIGNPATH_ENABLED == 'true'
+        shell: pwsh
+        run: |
+          $zips = Get-ChildItem "signed-installers" -Recurse -Filter "*.zip" -ErrorAction SilentlyContinue
+          foreach ($z in $zips) {
+            Expand-Archive -Path $z.FullName -DestinationPath "signed-installers/extracted" -Force
+          }
+          $signedFiles = Get-ChildItem "signed-installers" -Recurse -File | Where-Object { $_.Extension -in '.exe', '.msi' }
+          if (-not $signedFiles) {
+            throw "No signed .exe or .msi files found in signed-installers/"
+          }
+          Remove-Item "release-assets/*" -Force -ErrorAction SilentlyContinue
+          foreach ($f in $signedFiles) {
+            $sig = Get-AuthenticodeSignature -FilePath $f.FullName
+            if (-not $sig.SignerCertificate) {
+              throw "Expected signed file but found no SignerCertificate on $($f.Name) (Status: $($sig.Status))"
+            }
+            Write-Host "Verified signature on $($f.Name): $($sig.SignerCertificate.Subject) [$($sig.Status)]"
+            Copy-Item $f.FullName "release-assets/" -Force
+          }
+
+      - name: Publish installers to GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          APP_VERSION: ${{ steps.meta.outputs.version }}
+          SIGNPATH_ENABLED: ${{ vars.SIGNPATH_ENABLED }}
+        run: |
+          $tag = "v$env:APP_VERSION"
+          $notes = "Windows 10/11 (x64) インストーラー（公式 FLAC 1.5.0 同梱・NSIS / MSI）"
+          if ($env:SIGNPATH_ENABLED -eq "true") {
+            $notes += "`n`nFree code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/)."
+          }
+          $assets = Get-ChildItem "release-assets/*" | ForEach-Object { $_.FullName }
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag $assets --clobber
+          } else {
+            gh release create $tag $assets --title "DiscSheet $tag" --notes $notes
+          }
+          if ($LASTEXITCODE -ne 0) { throw "Failed to publish GitHub Release for $tag" }
