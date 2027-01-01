@@ -4,7 +4,7 @@
 # or run: wingetcreate update masazero.DiscSheet --version <VERSION> --urls <SETUP_EXE_URL>
 
 PackageIdentifier: masazero.DiscSheet
-PackageVersion: 0.7.0
+PackageVersion: 0.7.1
 PackageLocale: ja-JP
 Publisher: masazero
 PublisherUrl: https://github.com/masazero
@@ -25,7 +25,7 @@ Installers:
   - Architecture: x64
     InstallerType: nullsoft
     Scope: user
-    InstallerUrl: https://github.com/masazero/discsheet/releases/download/v0.7.0/DiscSheet_0.7.0_x64-setup.exe
-    InstallerSha256: 13F8D311410323BD33225694E8BD2387A753EBA95D0AA0FD72683F02D050C91B
+    InstallerUrl: https://github.com/masazero/discsheet/releases/download/v0.7.1/DiscSheet_0.7.1_x64-setup.exe
+    InstallerSha256: 374A6963B95097F672625D465D521F3DD3FC4832015100FE43129D71CAC3C04F
 ManifestType: singleton
 ManifestVersion: 1.6.0
