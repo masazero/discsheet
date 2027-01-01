@@ -160,7 +160,7 @@ async fn fetch_one_lyrics(
 
 pub async fn fetch_lyrics_batch(req: LyricsFetchRequest) -> Result<Vec<LyricsFetchResult>, String> {
     let client = Client::builder()
-        .user_agent("DiscSheet/0.7.2 (https://github.com/masazero/discsheet)")
+        .user_agent("DiscSheet/0.7.3 (https://github.com/masazero/discsheet)")
         .timeout(Duration::from_secs(7))
         .build()
         .map_err(|e| format!("通信クライアント初期化失敗: {}", e))?;

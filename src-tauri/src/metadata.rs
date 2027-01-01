@@ -4,7 +4,7 @@ use reqwest::Client;
 use serde_json::Value;
 use std::time::Duration;
 
-const USER_AGENT: &str = "DiscSheet/0.7.2 (https://github.com/masazero/discsheet)";
+const USER_AGENT: &str = "DiscSheet/0.7.3 (https://github.com/masazero/discsheet)";
 
 fn http_client_timeout(secs: u64) -> Result<Client, String> {
     Client::builder()
@@ -15,7 +15,7 @@ fn http_client_timeout(secs: u64) -> Result<Client, String> {
 }
 
 fn http_client() -> Result<Client, String> {
-    http_client_timeout(7)
+    http_client_timeout(8)
 }
 
 fn fmt_ms(ms: u64) -> String {
@@ -23,7 +23,402 @@ fn fmt_ms(ms: u64) -> String {
     format!("{}:{:02}", sec / 60, sec % 60)
 }
 
-/// Query MusicBrainz WS/2 by real DiscID, plus freedb 日本語 & GnuDB in parallel.
+/// Format a MusicBrainz lowercase genre slug into clean title casing (e.g. "j-pop" -> "J-Pop").
+fn format_genre_name(raw: &str) -> String {
+    let t = raw.trim();
+    if t.is_empty() {
+        return String::new();
+    }
+    let lower = t.to_ascii_lowercase();
+    match lower.as_str() {
+        "j-pop" | "jpop" => return "J-Pop".to_string(),
+        "j-rock" | "jrock" => return "J-Rock".to_string(),
+        "k-pop" | "kpop" => return "K-Pop".to_string(),
+        "c-pop" | "cpop" => return "C-Pop".to_string(),
+        "r&b" | "rnb" => return "R&B".to_string(),
+        "edm" => return "EDM".to_string(),
+        "idm" => return "IDM".to_string(),
+        "ost" => return "Soundtrack".to_string(),
+        "hip hop" | "hip-hop" => return "Hip-Hop".to_string(),
+        "lo-fi" | "lofi" => return "Lo-Fi".to_string(),
+        "synth-pop" | "synthpop" => return "Synth-Pop".to_string(),
+        "city pop" => return "City Pop".to_string(),
+        "kayokyoku" | "kayōkyoku" => return "歌謡曲".to_string(),
+        _ => {}
+    }
+    // Preserve non-ASCII (e.g. Japanese genre names) as-is
+    if !t.is_ascii() {
+        return t.to_string();
+    }
+    // Capitalize first letter after space, '-', or '/'
+    let mut out = String::with_capacity(t.len());
+    let mut cap_next = true;
+    for ch in t.chars() {
+        if cap_next && ch.is_ascii_alphabetic() {
+            out.push(ch.to_ascii_uppercase());
+            cap_next = false;
+        } else {
+            out.push(ch);
+            cap_next = ch == ' ' || ch == '-' || ch == '/';
+        }
+    }
+    out
+}
+
+fn best_mb_tag_from_array(arr_val: &Value) -> Option<String> {
+    let arr = arr_val.as_array()?;
+    let mut best: Option<(&str, i64)> = None;
+    for item in arr {
+        let name = item["name"].as_str().unwrap_or("").trim();
+        let count = item["count"].as_i64().unwrap_or(0);
+        if name.is_empty() || count <= 0 {
+            continue;
+        }
+        // Skip noisy non-genre folksonomy tags like years ("2023") or country codes
+        if name.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        if best.map(|(_, bc)| count > bc).unwrap_or(true) {
+            best = Some((name, count));
+        }
+    }
+    best.map(|(n, _)| format_genre_name(n))
+}
+
+fn extract_mb_genre(rel: &Value, tracks_json: &[Value]) -> String {
+    // 1) Release genres -> 2) Release-group genres -> 3) Main artist genres
+    if let Some(g) = best_mb_tag_from_array(&rel["genres"]) {
+        return g;
+    }
+    if let Some(g) = best_mb_tag_from_array(&rel["release-group"]["genres"]) {
+        return g;
+    }
+    if let Some(first_ac) = rel["artist-credit"].as_array().and_then(|a| a.first()) {
+        if let Some(g) = best_mb_tag_from_array(&first_ac["artist"]["genres"]) {
+            return g;
+        }
+    }
+    // 4) Tally recording genres across tracks
+    let mut track_genre_scores: std::collections::HashMap<String, i64> =
+        std::collections::HashMap::new();
+    for tr in tracks_json {
+        if let Some(arr) = tr["recording"]["genres"].as_array() {
+            for item in arr {
+                let name = item["name"].as_str().unwrap_or("").trim();
+                let count = item["count"].as_i64().unwrap_or(0);
+                if !name.is_empty() && count > 0 {
+                    *track_genre_scores
+                        .entry(name.to_ascii_lowercase())
+                        .or_insert(0) += count;
+                }
+            }
+        }
+    }
+    if let Some((top_name, _)) = track_genre_scores.into_iter().max_by_key(|(_, score)| *score) {
+        return format_genre_name(&top_name);
+    }
+    // 5) Fallback to release-group / release / artist folksonomy tags
+    if let Some(g) = best_mb_tag_from_array(&rel["release-group"]["tags"]) {
+        return g;
+    }
+    if let Some(g) = best_mb_tag_from_array(&rel["tags"]) {
+        return g;
+    }
+    if let Some(first_ac) = rel["artist-credit"].as_array().and_then(|a| a.first()) {
+        if let Some(g) = best_mb_tag_from_array(&first_ac["artist"]["tags"]) {
+            return g;
+        }
+    }
+    String::new()
+}
+
+fn extract_mb_label_info(rel: &Value) -> (String, String) {
+    let mut catalog = String::new();
+    let mut publisher = String::new();
+    if let Some(arr) = rel["label-info"].as_array() {
+        for li in arr {
+            if catalog.is_empty() {
+                if let Some(c) = li["catalog-number"].as_str().map(str::trim) {
+                    if !c.is_empty() && !c.eq_ignore_ascii_case("[none]") {
+                        catalog = c.to_string();
+                    }
+                }
+            }
+            if publisher.is_empty() {
+                if let Some(lbl) = li["label"]["name"].as_str().map(str::trim) {
+                    if !lbl.is_empty() && !lbl.eq_ignore_ascii_case("[no label]") {
+                        publisher = lbl.to_string();
+                    }
+                }
+            }
+            if !catalog.is_empty() && !publisher.is_empty() {
+                break;
+            }
+        }
+    }
+    (catalog, publisher)
+}
+
+fn push_unique(list: &mut Vec<String>, name: &str) {
+    let t = name.trim();
+    if t.is_empty() {
+        return;
+    }
+    if !list.iter().any(|x| x.eq_ignore_ascii_case(t)) {
+        list.push(t.to_string());
+    }
+}
+
+fn relation_artist_name(rel_obj: &Value) -> Option<&str> {
+    let credited = rel_obj["target-credit"].as_str().map(str::trim).unwrap_or("");
+    if !credited.is_empty() {
+        return Some(credited);
+    }
+    let name = rel_obj["artist"]["name"].as_str().map(str::trim).unwrap_or("");
+    if !name.is_empty() {
+        return Some(name);
+    }
+    None
+}
+
+/// Extract (composer, lyricist, arranger) from MusicBrainz recording & linked work relations.
+fn extract_mb_track_credits(track: &Value) -> (String, String, String) {
+    let mut composers: Vec<String> = Vec::new();
+    let mut lyricists: Vec<String> = Vec::new();
+    let mut arrangers: Vec<String> = Vec::new();
+    let mut writers: Vec<String> = Vec::new();
+
+    let mut classify_rel = |r: &Value| {
+        let rtype = r["type"].as_str().unwrap_or("").to_ascii_lowercase();
+        let Some(name) = relation_artist_name(r) else {
+            return;
+        };
+        match rtype.as_str() {
+            "composer" => push_unique(&mut composers, name),
+            "lyricist" => push_unique(&mut lyricists, name),
+            "writer" => push_unique(&mut writers, name),
+            "arranger" | "instrument arranger" | "vocal arranger" | "orchestrator" => {
+                push_unique(&mut arrangers, name)
+            }
+            _ => {}
+        }
+    };
+
+    if let Some(rec_rels) = track["recording"]["relations"].as_array() {
+        for r in rec_rels {
+            classify_rel(r);
+            // Walk linked Work relations (where MusicBrainz stores composer / lyricist / writer!)
+            if let Some(work_rels) = r["work"]["relations"].as_array() {
+                for wr in work_rels {
+                    classify_rel(wr);
+                }
+            }
+        }
+    }
+
+    // If composer was empty but generic "writer" exists, populate composer from writer
+    if composers.is_empty() && !writers.is_empty() {
+        composers = writers.clone();
+    }
+    if lyricists.is_empty() && !writers.is_empty() {
+        lyricists = writers;
+    }
+
+    (
+        composers.join(" / "),
+        lyricists.join(" / "),
+        arrangers.join(" / "),
+    )
+}
+
+fn parse_mb_release(
+    rel: &Value,
+    mb_disc_id: Option<&str>,
+    confidence: u8,
+) -> MetadataCandidate {
+    let rel_id = rel["id"].as_str().unwrap_or("").to_string();
+    let rg_id = rel["release-group"]["id"].as_str().map(|s| s.to_string());
+    let album = rel["title"].as_str().unwrap_or("").to_string();
+    let year = rel["date"]
+        .as_str()
+        .or_else(|| rel["release-group"]["first-release-date"].as_str())
+        .unwrap_or("")
+        .chars()
+        .take(4)
+        .collect::<String>();
+    let (album_artist, artist_sort) = extract_artist_credit(&rel["artist-credit"]);
+    let (catalog, publisher) = extract_mb_label_info(rel);
+
+    let media = rel["media"].as_array().cloned().unwrap_or_default();
+    let total_discs = media.len().max(1);
+    let target_medium = if let Some(did) = mb_disc_id {
+        media
+            .iter()
+            .find(|m| {
+                m["discs"]
+                    .as_array()
+                    .map(|ds| ds.iter().any(|d| d["id"].as_str() == Some(did)))
+                    .unwrap_or(false)
+            })
+            .or_else(|| media.first())
+    } else {
+        media.first()
+    };
+
+    let disc_pos = target_medium
+        .and_then(|m| m["position"].as_u64())
+        .unwrap_or(1);
+    let tracks_json = target_medium
+        .and_then(|m| m["tracks"].as_array())
+        .cloned()
+        .unwrap_or_default();
+
+    let genre = extract_mb_genre(rel, &tracks_json);
+
+    let tracks = tracks_json
+        .iter()
+        .enumerate()
+        .map(|(i, t)| {
+            let (t_artist, _) = extract_artist_credit(&t["artist-credit"]);
+            let artist = if t_artist.is_empty() {
+                album_artist.clone()
+            } else {
+                t_artist
+            };
+            let title = t["title"].as_str().unwrap_or("").to_string();
+            let ms = t["length"]
+                .as_u64()
+                .or_else(|| t["recording"]["length"].as_u64())
+                .unwrap_or(0);
+            let (composer, lyricist, arranger) = extract_mb_track_credits(t);
+            MetadataTrack {
+                num: format!("{:02}", i + 1),
+                title,
+                artist,
+                composer,
+                lyricist,
+                arranger,
+                comment: String::new(),
+                publisher: publisher.clone(),
+                title_sort: String::new(),
+                duration: fmt_ms(ms),
+            }
+        })
+        .collect();
+
+    let cover_url = if !rel_id.is_empty() {
+        Some(format!(
+            "https://coverartarchive.org/release/{}/front-1200",
+            rel_id
+        ))
+    } else {
+        None
+    };
+
+    MetadataCandidate {
+        source: "musicbrainz".to_string(),
+        source_label: "MusicBrainz".to_string(),
+        confidence,
+        release_id: rel_id,
+        release_group_id: rg_id,
+        album,
+        album_artist,
+        artist_sort,
+        album_sort: String::new(),
+        year,
+        genre,
+        disc: format!("{}/{}", disc_pos, total_discs),
+        catalog,
+        publisher,
+        comment: String::new(),
+        cover_url,
+        tracks,
+    }
+}
+
+/// Cross-enrich candidates from multiple matched DBs (MusicBrainz <-> freedb日本語 / GnuDB)
+/// so whichever candidate is selected automatically gets missing genre/year/label/credits/comments!
+fn merge_hybrid_candidates(candidates: &mut [MetadataCandidate]) {
+    if candidates.len() < 2 {
+        return;
+    }
+    let snapshot = candidates.to_vec();
+
+    // Best fallback values from freedb / GnuDB (classic CDDB often has genre & EXTD/EXTT comments)
+    let cddb_donor = snapshot
+        .iter()
+        .find(|c| c.source == "freedb_jp")
+        .or_else(|| snapshot.iter().find(|c| c.source == "gnudb"));
+    // Best fallback values from MusicBrainz (often has publisher, catalog, disc, composer/lyricist/arranger, cover)
+    let mb_donor = snapshot.iter().find(|c| c.source == "musicbrainz");
+
+    for cand in candidates.iter_mut() {
+        if cand.source == "musicbrainz" {
+            if let Some(donor) = cddb_donor {
+                if cand.genre.is_empty() && !donor.genre.is_empty() {
+                    cand.genre = donor.genre.clone();
+                }
+                if cand.year.is_empty() && !donor.year.is_empty() {
+                    cand.year = donor.year.clone();
+                }
+                if cand.comment.is_empty() && !donor.comment.is_empty() {
+                    cand.comment = donor.comment.clone();
+                }
+                if cand.tracks.len() == donor.tracks.len() {
+                    for (t, dt) in cand.tracks.iter_mut().zip(donor.tracks.iter()) {
+                        if t.comment.is_empty() && !dt.comment.is_empty() {
+                            t.comment = dt.comment.clone();
+                        }
+                    }
+                }
+            }
+        } else if let Some(donor) = mb_donor {
+            if cand.genre.is_empty() && !donor.genre.is_empty() {
+                cand.genre = donor.genre.clone();
+            }
+            if cand.year.is_empty() && !donor.year.is_empty() {
+                cand.year = donor.year.clone();
+            }
+            if cand.publisher.is_empty() && !donor.publisher.is_empty() {
+                cand.publisher = donor.publisher.clone();
+            }
+            if cand.catalog.is_empty() && !donor.catalog.is_empty() {
+                cand.catalog = donor.catalog.clone();
+            }
+            if cand.disc == "1/1" && !donor.disc.is_empty() && donor.disc != "1/1" {
+                cand.disc = donor.disc.clone();
+            }
+            if cand.artist_sort.is_empty() && !donor.artist_sort.is_empty() {
+                cand.artist_sort = donor.artist_sort.clone();
+            }
+            if cand.cover_url.is_none() && donor.cover_url.is_some() {
+                cand.cover_url = donor.cover_url.clone();
+            }
+            if cand.release_group_id.is_none() && donor.release_group_id.is_some() {
+                cand.release_group_id = donor.release_group_id.clone();
+            }
+            if cand.tracks.len() == donor.tracks.len() {
+                for (t, dt) in cand.tracks.iter_mut().zip(donor.tracks.iter()) {
+                    if t.composer.is_empty() && !dt.composer.is_empty() {
+                        t.composer = dt.composer.clone();
+                    }
+                    if t.lyricist.is_empty() && !dt.lyricist.is_empty() {
+                        t.lyricist = dt.lyricist.clone();
+                    }
+                    if t.arranger.is_empty() && !dt.arranger.is_empty() {
+                        t.arranger = dt.arranger.clone();
+                    }
+                    if t.publisher.is_empty() && !dt.publisher.is_empty() {
+                        t.publisher = dt.publisher.clone();
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Query MusicBrainz WS/2 by real DiscID, plus freedb 日本語 & GnuDB in parallel,
+/// then cross-enrich missing tags across matched DBs.
 pub async fn lookup_by_toc(toc: &CdTocInfo) -> Vec<MetadataCandidate> {
     let (mb_res, freedb_res, gnudb_res) = tokio::join!(
         lookup_musicbrainz_discid(&toc.mb_disc_id),
@@ -41,98 +436,43 @@ pub async fn lookup_by_toc(toc: &CdTocInfo) -> Vec<MetadataCandidate> {
     if let Ok(Some(cand)) = gnudb_res {
         out.push(cand);
     }
+    merge_hybrid_candidates(&mut out);
     out
 }
 
 async fn lookup_musicbrainz_discid(mb_disc_id: &str) -> Result<Vec<MetadataCandidate>, String> {
     let client = http_client()?;
-    let url = format!(
-        "https://musicbrainz.org/ws/2/discid/{}?inc=recordings+artists+artist-credits+labels+release-groups&fmt=json",
+    // Request full metadata: genres, tags, labels (publisher+catalog), and recording/work artist relations (composer/lyricist/arranger)
+    let full_url = format!(
+        "https://musicbrainz.org/ws/2/discid/{}?inc=recordings+artists+artist-credits+labels+release-groups+genres+tags+recording-level-rels+work-level-rels+artist-rels+work-rels&fmt=json",
         mb_disc_id
     );
-    let resp = client.get(&url).send().await.map_err(|e| e.to_string())?;
-    if !resp.status().is_success() {
-        return Ok(Vec::new());
-    }
+    let resp = match client.get(&full_url).send().await {
+        Ok(r) if r.status().is_success() => r,
+        _ => {
+            // Fallback to lighter query (genres + labels without deep rels) if release is huge or timed out
+            let lite_url = format!(
+                "https://musicbrainz.org/ws/2/discid/{}?inc=recordings+artists+artist-credits+labels+release-groups+genres+tags&fmt=json",
+                mb_disc_id
+            );
+            let r2 = client.get(&lite_url).send().await.map_err(|e| e.to_string())?;
+            if !r2.status().is_success() {
+                return Ok(Vec::new());
+            }
+            r2
+        }
+    };
+
     let json: Value = resp.json().await.map_err(|e| e.to_string())?;
-    let releases = json.get("releases").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+    let releases = json
+        .get("releases")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
 
     let mut candidates = Vec::new();
     for rel in releases.iter().take(4) {
-        let rel_id = rel["id"].as_str().unwrap_or("").to_string();
-        let rg_id = rel["release-group"]["id"].as_str().map(|s| s.to_string());
-        let album = rel["title"].as_str().unwrap_or("").to_string();
-        let year = rel["date"].as_str().unwrap_or("").chars().take(4).collect::<String>();
-        let (album_artist, artist_sort) = extract_artist_credit(&rel["artist-credit"]);
-        let catalog = rel["label-info"]
-            .as_array()
-            .and_then(|arr| arr.first())
-            .and_then(|li| li["catalog-number"].as_str())
-            .unwrap_or("")
-            .to_string();
-
-        let media = rel["media"].as_array().cloned().unwrap_or_default();
-        let total_discs = media.len().max(1);
-        let target_medium = media
-            .iter()
-            .find(|m| {
-                m["discs"]
-                    .as_array()
-                    .map(|ds| ds.iter().any(|d| d["id"].as_str() == Some(mb_disc_id)))
-                    .unwrap_or(false)
-            })
-            .or_else(|| media.first());
-
-        let disc_pos = target_medium
-            .and_then(|m| m["position"].as_u64())
-            .unwrap_or(1);
-        let tracks_json = target_medium
-            .and_then(|m| m["tracks"].as_array())
-            .cloned()
-            .unwrap_or_default();
-
-        let tracks = tracks_json
-            .iter()
-            .enumerate()
-            .map(|(i, t)| {
-                let (t_artist, _) = extract_artist_credit(&t["artist-credit"]);
-                let artist = if t_artist.is_empty() { album_artist.clone() } else { t_artist };
-                let title = t["title"].as_str().unwrap_or("").to_string();
-                let ms = t["length"].as_u64().or_else(|| t["recording"]["length"].as_u64()).unwrap_or(0);
-                MetadataTrack {
-                    num: format!("{:02}", i + 1),
-                    title,
-                    artist,
-                    composer: String::new(),
-                    title_sort: String::new(),
-                    duration: fmt_ms(ms),
-                }
-            })
-            .collect();
-
-        let cover_url = if !rel_id.is_empty() {
-            Some(format!("https://coverartarchive.org/release/{}/front-1200", rel_id))
-        } else {
-            None
-        };
-
-        candidates.push(MetadataCandidate {
-            source: "musicbrainz".to_string(),
-            source_label: "MusicBrainz".to_string(),
-            confidence: 99,
-            release_id: rel_id,
-            release_group_id: rg_id,
-            album,
-            album_artist,
-            artist_sort,
-            album_sort: String::new(),
-            year,
-            genre: String::new(),
-            disc: format!("{}/{}", disc_pos, total_discs),
-            catalog,
-            cover_url,
-            tracks,
-        });
+        candidates.push(parse_mb_release(rel, Some(mb_disc_id), 99));
     }
     Ok(candidates)
 }
@@ -180,7 +520,7 @@ async fn lookup_cddb_http(
     );
 
     let url = format!(
-        "{}?cmd={}&hello=user+discsheet.local+DiscSheet+0.1.0&proto=6",
+        "{}?cmd={}&hello=user+discsheet.local+DiscSheet+0.7.3&proto=6",
         base_url,
         url_encode_spaces(&query_cmd)
     );
@@ -215,7 +555,7 @@ async fn lookup_cddb_http(
     // Fetch full XMCD entry
     let read_cmd = format!("cddb read {} {}", category, disc_id);
     let read_url = format!(
-        "{}?cmd={}&hello=user+discsheet.local+DiscSheet+0.1.0&proto=6",
+        "{}?cmd={}&hello=user+discsheet.local+DiscSheet+0.7.3&proto=6",
         base_url,
         url_encode_spaces(&read_cmd)
     );
@@ -246,6 +586,14 @@ fn decode_cddb_bytes(bytes: &[u8]) -> String {
     sjis.into_owned()
 }
 
+fn unescape_xmcd_ext(s: &str) -> String {
+    s.replace("\\n", " ")
+        .replace("\\t", " ")
+        .replace("\\\\", "\\")
+        .trim()
+        .to_string()
+}
+
 fn parse_xmcd(
     xmcd: &str,
     source: &str,
@@ -256,7 +604,9 @@ fn parse_xmcd(
     let mut dtitle = String::new();
     let mut dyear = String::new();
     let mut dgenre = String::new();
+    let mut extd = String::new();
     let mut titles: Vec<String> = vec![String::new(); toc.tracks.len()];
+    let mut extts: Vec<String> = vec![String::new(); toc.tracks.len()];
 
     for line in xmcd.lines() {
         if let Some(v) = line.strip_prefix("DTITLE=") {
@@ -265,11 +615,21 @@ fn parse_xmcd(
             dyear.push_str(v.trim());
         } else if let Some(v) = line.strip_prefix("DGENRE=") {
             dgenre.push_str(v.trim());
+        } else if let Some(v) = line.strip_prefix("EXTD=") {
+            extd.push_str(v.trim_end_matches('\r'));
         } else if let Some(rest) = line.strip_prefix("TTITLE") {
             if let Some((idx_s, val)) = rest.split_once('=') {
                 if let Ok(idx) = idx_s.parse::<usize>() {
                     if idx < titles.len() {
                         titles[idx].push_str(val.trim_end_matches('\r'));
+                    }
+                }
+            }
+        } else if let Some(rest) = line.strip_prefix("EXTT") {
+            if let Some((idx_s, val)) = rest.split_once('=') {
+                if let Ok(idx) = idx_s.parse::<usize>() {
+                    if idx < extts.len() {
+                        extts[idx].push_str(val.trim_end_matches('\r'));
                     }
                 }
             }
@@ -281,6 +641,7 @@ fn parse_xmcd(
     } else {
         (String::new(), dtitle.trim().to_string())
     };
+    let album_comment = unescape_xmcd_ext(&extd);
 
     let tracks = toc
         .tracks
@@ -293,11 +654,21 @@ fn parse_xmcd(
             } else {
                 (album_artist.clone(), raw)
             };
+            let track_ext = extts.get(i).map(|s| unescape_xmcd_ext(s)).unwrap_or_default();
+            let comment = if !track_ext.is_empty() {
+                track_ext
+            } else {
+                album_comment.clone()
+            };
             MetadataTrack {
                 num: format!("{:02}", i + 1),
                 title,
                 artist,
                 composer: String::new(),
+                lyricist: String::new(),
+                arranger: String::new(),
+                comment,
+                publisher: String::new(),
                 title_sort: String::new(),
                 duration: t.duration_str.clone(),
             }
@@ -318,6 +689,8 @@ fn parse_xmcd(
         genre: dgenre,
         disc: "1/1".to_string(),
         catalog: String::new(),
+        publisher: String::new(),
+        comment: album_comment,
         cover_url: None,
         tracks,
     }
@@ -385,11 +758,23 @@ async fn search_itunes_jp(query: &str) -> Result<Vec<MetadataCandidate>, String>
             .await;
 
         let mut tracks = Vec::new();
+        let mut disc_num: u64 = 1;
+        let mut disc_cnt: u64 = 1;
         if let Ok(tr) = track_resp {
             if let Ok(tj) = tr.json::<Value>().await {
                 if let Some(arr) = tj["results"].as_array() {
                     for entry in arr {
                         if entry["wrapperType"].as_str() == Some("track") {
+                            if let Some(dn) = entry["discNumber"].as_u64() {
+                                if tracks.is_empty() && dn > 0 {
+                                    disc_num = dn;
+                                }
+                            }
+                            if let Some(dc) = entry["discCount"].as_u64() {
+                                if dc > disc_cnt {
+                                    disc_cnt = dc;
+                                }
+                            }
                             let tnum = entry["trackNumber"].as_u64().unwrap_or((tracks.len() + 1) as u64);
                             let ms = entry["trackTimeMillis"].as_u64().unwrap_or(0);
                             tracks.push(MetadataTrack {
@@ -397,6 +782,10 @@ async fn search_itunes_jp(query: &str) -> Result<Vec<MetadataCandidate>, String>
                                 title: entry["trackName"].as_str().unwrap_or("").to_string(),
                                 artist: entry["artistName"].as_str().unwrap_or(&album_artist).to_string(),
                                 composer: String::new(),
+                                lyricist: String::new(),
+                                arranger: String::new(),
+                                comment: String::new(),
+                                publisher: String::new(),
                                 title_sort: String::new(),
                                 duration: fmt_ms(ms),
                             });
@@ -418,8 +807,10 @@ async fn search_itunes_jp(query: &str) -> Result<Vec<MetadataCandidate>, String>
             album_sort: String::new(),
             year,
             genre,
-            disc: "1/1".to_string(),
+            disc: format!("{}/{}", disc_num, disc_cnt.max(disc_num)),
             catalog: String::new(),
+            publisher: String::new(),
+            comment: String::new(),
             cover_url,
             tracks,
         });
@@ -447,67 +838,27 @@ async fn search_musicbrainz_query(query: &str) -> Result<Vec<MetadataCandidate>,
         if rel_id.is_empty() {
             continue;
         }
-        // Fetch tracks for this release
+        // Fetch full tracks + genres + labels + composer/lyricist/arranger relations
         let detail_url = format!(
-            "https://musicbrainz.org/ws/2/release/{}?inc=recordings+artists+artist-credits+labels+release-groups&fmt=json",
+            "https://musicbrainz.org/ws/2/release/{}?inc=recordings+artists+artist-credits+labels+release-groups+genres+tags+recording-level-rels+work-level-rels+artist-rels+work-rels&fmt=json",
             rel_id
         );
-        let Ok(dr) = client.get(&detail_url).send().await else { continue };
-        let Ok(dj) = dr.json::<Value>().await else { continue };
-
-        let rg_id = dj["release-group"]["id"].as_str().map(|s| s.to_string());
-        let album = dj["title"].as_str().unwrap_or("").to_string();
-        let year = dj["date"].as_str().unwrap_or("").chars().take(4).collect();
-        let (album_artist, artist_sort) = extract_artist_credit(&dj["artist-credit"]);
-        let catalog = dj["label-info"]
-            .as_array()
-            .and_then(|arr| arr.first())
-            .and_then(|li| li["catalog-number"].as_str())
-            .unwrap_or("")
-            .to_string();
-
-        let tracks_json = dj["media"]
-            .as_array()
-            .and_then(|m| m.first())
-            .and_then(|m| m["tracks"].as_array())
-            .cloned()
-            .unwrap_or_default();
-
-        let tracks = tracks_json
-            .iter()
-            .enumerate()
-            .map(|(i, t)| {
-                let (t_artist, _) = extract_artist_credit(&t["artist-credit"]);
-                let artist = if t_artist.is_empty() { album_artist.clone() } else { t_artist };
-                let ms = t["length"].as_u64().or_else(|| t["recording"]["length"].as_u64()).unwrap_or(0);
-                MetadataTrack {
-                    num: format!("{:02}", i + 1),
-                    title: t["title"].as_str().unwrap_or("").to_string(),
-                    artist,
-                    composer: String::new(),
-                    title_sort: String::new(),
-                    duration: fmt_ms(ms),
+        let dr = match client.get(&detail_url).send().await {
+            Ok(r) if r.status().is_success() => r,
+            _ => {
+                let lite = format!(
+                    "https://musicbrainz.org/ws/2/release/{}?inc=recordings+artists+artist-credits+labels+release-groups+genres+tags&fmt=json",
+                    rel_id
+                );
+                let Ok(r2) = client.get(&lite).send().await else { continue };
+                if !r2.status().is_success() {
+                    continue;
                 }
-            })
-            .collect();
-
-        out.push(MetadataCandidate {
-            source: "musicbrainz".to_string(),
-            source_label: "MusicBrainz".to_string(),
-            confidence: 92,
-            release_id: rel_id.clone(),
-            release_group_id: rg_id,
-            album,
-            album_artist,
-            artist_sort,
-            album_sort: String::new(),
-            year,
-            genre: String::new(),
-            disc: "1/1".to_string(),
-            catalog,
-            cover_url: Some(format!("https://coverartarchive.org/release/{}/front-1200", rel_id)),
-            tracks,
-        });
+                r2
+            }
+        };
+        let Ok(dj) = dr.json::<Value>().await else { continue };
+        out.push(parse_mb_release(&dj, None, 92));
     }
     Ok(out)
 }

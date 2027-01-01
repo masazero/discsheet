@@ -497,7 +497,7 @@ pub async fn run_rip_job(
     let start_all = Instant::now();
     let rip_timestamp = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
     let mut log_lines = vec![
-        format!("DiscSheet 0.7.2 (Windows) — AccurateRip v1/v2 & {} Verify Log", preset.short_name),
+        format!("DiscSheet 0.7.3 (Windows) — AccurateRip v1/v2 & {} Verify Log", preset.short_name),
         format!("Date:      {}", rip_timestamp),
         format!("Drive:     {} ({}) | Read Offset: {:+} samples", req.drive_letter, req.drive_label, req.read_offset),
         format!("Album:     {} — {} ({})", req.album_artist, req.album, req.year),
@@ -1038,7 +1038,7 @@ pub async fn run_rip_job(
         cue.push_str(&format!("REM GENRE \"{}\"\r\n", req.genre));
         cue.push_str(&format!("REM DATE {}\r\n", req.year));
         cue.push_str(&format!("REM DISCID {}\r\n", req.cddb_disc_id.to_uppercase()));
-        cue.push_str("REM COMMENT \"DiscSheet 0.7.2\"\r\n");
+        cue.push_str("REM COMMENT \"DiscSheet 0.7.3\"\r\n");
         cue.push_str(&format!("PERFORMER \"{}\"\r\n", req.album_artist.replace('"', "'")));
         cue.push_str(&format!("TITLE \"{}\"\r\n", req.album.replace('"', "'")));
         for (num, title, artist, fname) in &cue_entries {

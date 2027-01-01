@@ -60,6 +60,10 @@ export interface MetadataTrack {
   title: string;
   artist: string;
   composer: string;
+  lyricist?: string;
+  arranger?: string;
+  comment?: string;
+  publisher?: string;
   titleSort: string;
   duration: string;
 }
@@ -78,6 +82,8 @@ export interface MetadataCandidate {
   genre: string;
   disc: string;
   catalog: string;
+  publisher?: string;
+  comment?: string;
   coverUrl: string | null;
   tracks: MetadataTrack[];
 }

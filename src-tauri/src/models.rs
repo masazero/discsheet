@@ -77,6 +77,14 @@ pub struct MetadataTrack {
     pub title: String,
     pub artist: String,
     pub composer: String,
+    #[serde(default)]
+    pub lyricist: String,
+    #[serde(default)]
+    pub arranger: String,
+    #[serde(default)]
+    pub comment: String,
+    #[serde(default)]
+    pub publisher: String,
     pub title_sort: String,
     pub duration: String,
 }
@@ -98,6 +106,10 @@ pub struct MetadataCandidate {
     pub genre: String,
     pub disc: String,
     pub catalog: String,
+    #[serde(default)]
+    pub publisher: String,
+    #[serde(default)]
+    pub comment: String,
     pub cover_url: Option<String>,
     pub tracks: Vec<MetadataTrack>,
 }

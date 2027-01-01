@@ -135,43 +135,66 @@ interface OptionalColDef {
 }
 
 const OPTIONAL_COL_DEFS: OptionalColDef[] = [
-  { key: 'composer', label: '作曲', width: '130px', group: 'basic' },
-  { key: 'titleSort', label: 'Sort(読み)', width: '140px', group: 'basic' },
-  { key: 'filename', label: 'ファイル名', width: '210px', mono: true, steOnly: true, group: 'basic' },
-  { key: 'tagFormat', label: 'タグ形式', width: '124px', mono: true, readOnly: true, group: 'basic' },
   { key: 'album', label: 'アルバム', width: '160px', steOnly: true, group: 'album' },
   { key: 'albumArtist', label: 'アルバムアーティスト', width: '150px', steOnly: true, group: 'album' },
   { key: 'year', label: '発売年', width: '68px', mono: true, align: 'center', steOnly: true, group: 'album' },
   { key: 'genre', label: 'ジャンル', width: '110px', steOnly: true, group: 'album' },
   { key: 'disc', label: 'Disc', width: '64px', mono: true, align: 'center', steOnly: true, group: 'album' },
-  { key: 'catalog', label: '規格品番', width: '108px', mono: true, steOnly: true, group: 'album' },
-  { key: 'comment', label: 'コメント', width: '160px', group: 'detail' },
-  { key: 'publisher', label: 'レーベル', width: '130px', group: 'detail' },
-  { key: 'bpm', label: 'BPM', width: '64px', mono: true, align: 'center', group: 'detail' },
+  { key: 'composer', label: '作曲', width: '130px', group: 'basic' },
   { key: 'lyricist', label: '作詞', width: '120px', group: 'detail' },
   { key: 'arranger', label: '編曲', width: '120px', group: 'detail' },
+  { key: 'titleSort', label: 'Sort(読み)', width: '140px', group: 'basic' },
+  { key: 'publisher', label: 'レーベル', width: '130px', group: 'detail' },
+  { key: 'comment', label: 'コメント', width: '160px', group: 'detail' },
+  { key: 'bpm', label: 'BPM', width: '64px', mono: true, align: 'center', group: 'detail' },
   { key: 'grouping', label: 'グループ', width: '120px', group: 'detail' },
   { key: 'lyrics', label: '歌詞', width: '180px', group: 'detail' },
+  { key: 'catalog', label: '規格品番', width: '108px', mono: true, steOnly: true, group: 'album' },
+  { key: 'filename', label: 'ファイル名', width: '210px', mono: true, steOnly: true, group: 'basic' },
+  { key: 'tagFormat', label: 'タグ形式', width: '124px', mono: true, readOnly: true, group: 'basic' },
 ];
 
+// All ID3v2.3 standard frames (◎) + Sort(読み) + 編曲 are visible by default in both CD & STE modes!
+const VISIBLE_COLS_SCHEMA_VERSION = 2;
+
 const DEFAULT_VISIBLE_COLS: Record<OptionalColKey, boolean> = {
+  album: true,
+  albumArtist: true,
+  year: true,
+  genre: true,
+  disc: true,
   composer: true,
+  lyricist: true,
+  arranger: true,
   titleSort: true,
+  publisher: true,
+  comment: true,
+  bpm: true,
+  grouping: true,
+  lyrics: true,
+  catalog: false,
   filename: true,
   tagFormat: true,
+};
+
+const COMPACT_VISIBLE_COLS: Record<OptionalColKey, boolean> = {
   album: false,
   albumArtist: false,
   year: false,
   genre: false,
   disc: false,
-  catalog: false,
-  comment: false,
-  publisher: false,
-  bpm: false,
+  composer: true,
   lyricist: false,
   arranger: false,
+  titleSort: true,
+  publisher: false,
+  comment: false,
+  bpm: false,
   grouping: false,
   lyrics: false,
+  catalog: false,
+  filename: true,
+  tagFormat: true,
 };
 
 function colIndexToLetter(idx: number): string {
@@ -253,12 +276,17 @@ function readCachedSettingsSync(): Record<string, unknown> {
   return {};
 }
 
-function mergeVisibleCols(raw: unknown): Record<OptionalColKey, boolean> {
+function mergeVisibleCols(raw: unknown, schemaVersion?: unknown): Record<OptionalColKey, boolean> {
   const merged: Record<OptionalColKey, boolean> = { ...DEFAULT_VISIBLE_COLS };
   if (raw && typeof raw === 'object') {
     const obj = raw as Record<string, unknown>;
+    const isUpgradingFromLegacy = schemaVersion !== VISIBLE_COLS_SCHEMA_VERSION;
     (Object.keys(DEFAULT_VISIBLE_COLS) as OptionalColKey[]).forEach((k) => {
-      if (typeof obj[k] === 'boolean') merged[k] = obj[k] as boolean;
+      if (typeof obj[k] === 'boolean') {
+        // When upgrading from v0.7.2 or earlier, automatically turn ON all ID3v2.3 standard columns
+        // while keeping any extra columns the user previously enabled; after v2 is saved, respect exact toggles!
+        merged[k] = isUpgradingFromLegacy ? DEFAULT_VISIBLE_COLS[k] || (obj[k] as boolean) : (obj[k] as boolean);
+      }
     });
   }
   return merged;
@@ -398,7 +426,7 @@ export default function App() {
 
   // Column visibility picker (persisted!)
   const [visibleCols, setVisibleCols] = useState<Record<OptionalColKey, boolean>>(() =>
-    mergeVisibleCols(initCfg.visibleCols)
+    mergeVisibleCols(initCfg.visibleCols, initCfg.visibleColsVersion)
   );
   const [colMenuOpen, setColMenuOpen] = useState(false);
 
@@ -457,7 +485,7 @@ export default function App() {
   const [organizing, setOrganizing] = useState(false);
 
   // Software Version & Auto-Updater state
-  const [appVersion, setAppVersion] = useState<string>('0.7.2');
+  const [appVersion, setAppVersion] = useState<string>('0.7.3');
   const [updaterConfig, setUpdaterConfig] = useState<UpdaterConfigStatus>({
     hasToken: false,
     repo: 'masazero/discsheet',
@@ -690,11 +718,7 @@ export default function App() {
 
       const baseTracks = currentToc?.tracks ?? [];
       const emptyExt = {
-        comment: '',
-        publisher: '',
         bpm: '',
-        lyricist: '',
-        arranger: '',
         grouping: '',
         lyrics: '',
         arStatus: '' as const,
@@ -716,6 +740,10 @@ export default function App() {
                 title: mt?.title || `Track ${String(t.trackNumber).padStart(2, '0')}`,
                 artist: mt?.artist || effectiveArtist,
                 composer: mt?.composer || '',
+                lyricist: mt?.lyricist || '',
+                arranger: mt?.arranger || '',
+                publisher: mt?.publisher || cand.publisher || '',
+                comment: mt?.comment || cand.comment || '',
                 titleSort: mt?.titleSort || '',
                 ...emptyExt,
                 duration: t.durationStr,
@@ -735,6 +763,10 @@ export default function App() {
               title: mt.title,
               artist: mt.artist || effectiveArtist,
               composer: mt.composer || '',
+              lyricist: mt.lyricist || '',
+              arranger: mt.arranger || '',
+              publisher: mt.publisher || cand.publisher || '',
+              comment: mt.comment || cand.comment || '',
               titleSort: mt.titleSort || '',
               ...emptyExt,
               duration: mt.duration,
@@ -973,7 +1005,7 @@ export default function App() {
       let savedCodecId = '';
       if (saved) {
         if (saved.theme === 'light' || saved.theme === 'dark') setTheme(saved.theme);
-        if (saved.visibleCols) setVisibleCols(mergeVisibleCols(saved.visibleCols));
+        if (saved.visibleCols) setVisibleCols(mergeVisibleCols(saved.visibleCols, saved.visibleColsVersion));
         if (saved.steId3Version === 'id3v23' || saved.steId3Version === 'id3v24' || saved.steId3Version === 'keep') {
           setSteId3Version(saved.steId3Version);
         }
@@ -1151,6 +1183,7 @@ export default function App() {
       saveAppSettings({
         theme,
         visibleCols,
+        visibleColsVersion: VISIBLE_COLS_SCHEMA_VERSION,
         steId3Version,
         codecId,
         threads,
@@ -3532,13 +3565,24 @@ export default function App() {
                     >
                       <div className="flex items-center justify-between gap-2">
                         <span className="text-[11.5px] font-semibold">表示するタグ項目と互換性</span>
-                        <button
-                          className="text-[11px] hover:underline cursor-pointer"
-                          style={{ color: 'var(--laser)' }}
-                          onClick={() => setVisibleCols(DEFAULT_VISIBLE_COLS)}
-                        >
-                          標準に戻す
-                        </button>
+                        <div className="flex items-center gap-2">
+                          <button
+                            className="text-[11px] hover:underline cursor-pointer"
+                            style={{ color: 'var(--laser)' }}
+                            onClick={() => setVisibleCols(DEFAULT_VISIBLE_COLS)}
+                            title="ID3v2.3標準フレーム(◎)とSort・編曲をすべて表示します"
+                          >
+                            ID3v2.3標準
+                          </button>
+                          <button
+                            className="text-[11px] hover:underline cursor-pointer"
+                            style={{ color: 'var(--ink-secondary)' }}
+                            onClick={() => setVisibleCols(COMPACT_VISIBLE_COLS)}
+                            title="基本項目のみのコンパクト表示に切り替えます"
+                          >
+                            基本のみ
+                          </button>
+                        </div>
                       </div>
                       <div
                         className="px-2 py-1.5 rounded border text-[11px] flex items-center justify-between gap-2"
