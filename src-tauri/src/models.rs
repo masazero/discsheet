@@ -254,6 +254,8 @@ pub struct RipRequest {
     pub ar_id1: u32,
     pub ar_id2: u32,
     pub total_tracks_on_disc: u8,
+    #[serde(default)]
+    pub disc_leadout_lba: u32,
     pub codec_id: String,
     pub threads: u8,
     pub output_base_dir: String,
@@ -297,6 +299,58 @@ pub struct DriveMediaState {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct OffsetCalibrationResult {
+    pub drive_label: String,
+    pub detected_offset: i32,
+    pub current_offset: i32,
+    pub matched_tracks: usize,
+    pub checked_tracks: usize,
+    pub confidence: u32,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RipHistoryTrack {
+    pub track_number: u8,
+    pub num: String,
+    pub title: String,
+    pub artist: String,
+    pub ar_status: String,
+    pub ar_text: String,
+    pub verify_status: String,
+    pub verify_text: String,
+    pub ratio: String,
+    pub output_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RipHistoryEntry {
+    pub id: String,
+    pub timestamp: String,
+    pub album: String,
+    pub album_artist: String,
+    pub disc: String,
+    pub cddb_disc_id: String,
+    pub drive_label: String,
+    pub read_offset: i32,
+    pub codec_name: String,
+    pub output_dir: String,
+    pub cue_path: Option<String>,
+    pub completed_tracks: usize,
+    pub skipped_tracks: usize,
+    pub accurate_count: usize,
+    pub mismatch_count: usize,
+    pub unregistered_count: usize,
+    pub verify_ok_count: usize,
+    pub replay_gain_applied: bool,
+    pub tracks: Vec<RipHistoryTrack>,
+    pub log_text: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct RipProgressEvent {
     pub track_number: u8,
     pub status: String, // "reading" | "retry" | "encoding" | "done" | "skipped" | "error"
@@ -322,6 +376,8 @@ pub struct RipCompleteResult {
     pub ejected: bool,
     #[serde(default)]
     pub replay_gain_applied: bool,
+    #[serde(default)]
+    pub history_entry: Option<RipHistoryEntry>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

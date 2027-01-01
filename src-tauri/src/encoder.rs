@@ -1,11 +1,14 @@
 use crate::cdrom::{
-    compute_accuraterip_v2_crc, eject_drive, read_audio_sectors, CD_SECTOR_SIZE, SECTORS_PER_SECOND,
+    compute_accuraterip_crcs, eject_drive, find_frame450_offset_matches, read_audio_sectors,
+    read_audio_sectors_padded, CD_SECTOR_SIZE, SECTORS_PER_SECOND,
 };
-use crate::metadata::fetch_accuraterip_checksums;
+use crate::metadata::{fetch_accuraterip_checksums, AccurateRipDbEntry};
 use crate::models::{
     AudioVerifyResult, CdPreviewResult, EncoderPreset, ExistingFileCheckRequest,
-    ExistingFileCheckResult, RipCompleteResult, RipProgressEvent, RipRequest,
+    ExistingFileCheckResult, RipCompleteResult, RipHistoryEntry, RipHistoryTrack, RipProgressEvent,
+    RipRequest,
 };
+use crate::settings::append_rip_history;
 use crate::tags::{apply_tags_to_file, decode_data_url, resize_image_bytes, TagWriteFields};
 use chrono::Local;
 use lofty::picture::MimeType;
@@ -492,14 +495,15 @@ pub async fn run_rip_job(
     });
 
     let start_all = Instant::now();
+    let rip_timestamp = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
     let mut log_lines = vec![
-        format!("DiscSheet 0.7.1 (Windows) — AccurateRip v2 & {} Verify Log", preset.short_name),
-        format!("Date:      {}", Local::now().format("%Y-%m-%d %H:%M:%S")),
+        format!("DiscSheet 0.7.2 (Windows) — AccurateRip v1/v2 & {} Verify Log", preset.short_name),
+        format!("Date:      {}", rip_timestamp),
         format!("Drive:     {} ({}) | Read Offset: {:+} samples", req.drive_letter, req.drive_label, req.read_offset),
         format!("Album:     {} — {} ({})", req.album_artist, req.album, req.year),
         format!("Sort Tags: ARTISTSORT=\"{}\" | ALBUMSORT=\"{}\"", req.artist_sort, req.album_sort),
         format!("Encoder:   {} {}", preset.executable, preset.args.join(" ")),
-        format!("Verify:    AccurateRip v2 = {} | Encoder Verify = {}",
+        format!("Verify:    AccurateRip v1/v2 (別プレス照合対応) = {} | Encoder Verify = {}",
             if req.accurate_rip { "ON (CD読込照合)" } else { "OFF" },
             if has_encoder_verify { "ON (--verify デコードMD5照合)" } else if preset.lossless { "Lossless" } else { "Lossy" }
         ),
@@ -509,8 +513,103 @@ pub async fn run_rip_job(
     let mut last_output_dir = PathBuf::from(&req.output_base_dir);
     let mut cue_entries: Vec<(String, String, String, String)> = Vec::new();
     let mut output_paths: Vec<PathBuf> = Vec::new();
+    let mut history_tracks: Vec<RipHistoryTrack> = Vec::new();
     let mut completed = 0usize;
     let mut skipped = 0usize;
+    let mut accurate_count = 0usize;
+    let mut mismatch_count = 0usize;
+    let mut unregistered_count = 0usize;
+    let mut verify_ok_count = 0usize;
+    let mut pressing_offsets_seen: Vec<i32> = Vec::new();
+
+    // Helper: evaluate AR v2 -> AR v1 -> Cross-Pressing Offset (frame-450 sliding window)
+    let evaluate_ar = |raw_buf: &[u8],
+                       base_idx: usize,
+                       track_samples: usize,
+                       margin_samples: usize,
+                       is_first: bool,
+                       is_last: bool,
+                       entries_opt: Option<&Vec<AccurateRipDbEntry>>,
+                       ar_enabled: bool|
+     -> (u32, String, String, Option<i32>) {
+        let track_bytes = track_samples * 4;
+        let pcm_slice = &raw_buf[base_idx * 4..base_idx * 4 + track_bytes];
+        let (crc_v1, crc_v2) = compute_accuraterip_crcs(pcm_slice, is_first, is_last);
+        if !ar_enabled {
+            return (crc_v2, "disabled".to_string(), "AR OFF".to_string(), None);
+        }
+        let Some(entries) = entries_opt else {
+            return (crc_v2, "unregistered".to_string(), "AR 未登録".to_string(), None);
+        };
+        if entries.is_empty() {
+            return (crc_v2, "unregistered".to_string(), "AR 未登録".to_string(), None);
+        }
+
+        // 1) Exact match at pressing_offset = 0 (prefer v2, then v1)
+        if let Some(m) = entries.iter().find(|e| e.crc == crc_v2) {
+            return (
+                crc_v2,
+                "accurate".to_string(),
+                format!("AR ✓({})", m.confidence),
+                Some(0),
+            );
+        }
+        if let Some(m) = entries.iter().find(|e| e.crc == crc_v1) {
+            return (
+                crc_v1,
+                "accurate".to_string(),
+                format!("AR ✓v1({})", m.confidence),
+                Some(0),
+            );
+        }
+
+        // 2) Cross-pressing / offset search using AccurateRip's frame-450 offset_crc
+        if margin_samples > 0 && track_samples >= 460 * 588 {
+            let offset_targets: Vec<(u32, u8)> = entries
+                .iter()
+                .filter(|e| e.offset_crc != 0)
+                .map(|e| (e.offset_crc, e.confidence))
+                .collect();
+            let center_450 = base_idx + 450 * 588;
+            let candidates =
+                find_frame450_offset_matches(raw_buf, center_450, margin_samples, &offset_targets);
+
+            let total_buf_samples = raw_buf.len() / 4;
+            for (p_off, _c) in candidates.into_iter().take(12) {
+                if p_off == 0 {
+                    continue;
+                }
+                let shifted_start = (base_idx as isize) + (p_off as isize);
+                if shifted_start < 0 {
+                    continue;
+                }
+                let s_idx = shifted_start as usize;
+                if s_idx + track_samples > total_buf_samples {
+                    continue;
+                }
+                let shifted_slice = &raw_buf[s_idx * 4..s_idx * 4 + track_bytes];
+                let (sv1, sv2) = compute_accuraterip_crcs(shifted_slice, is_first, is_last);
+                if let Some(m) = entries.iter().find(|e| e.crc == sv2) {
+                    return (
+                        sv2,
+                        "accurate".to_string(),
+                        format!("AR ✓({}) [{:+}]", m.confidence, p_off),
+                        Some(p_off),
+                    );
+                }
+                if let Some(m) = entries.iter().find(|e| e.crc == sv1) {
+                    return (
+                        sv1,
+                        "accurate".to_string(),
+                        format!("AR ✓v1({}) [{:+}]", m.confidence, p_off),
+                        Some(p_off),
+                    );
+                }
+            }
+        }
+
+        (crc_v2, "mismatch".to_string(), "AR 不一致".to_string(), None)
+    };
 
     for track in &req.tracks {
         if cancel_flag.load(Ordering::Relaxed) {
@@ -556,6 +655,18 @@ pub async fn run_rip_job(
                 track.num,
                 track.title.chars().take(30).collect::<String>(),
             ));
+            history_tracks.push(RipHistoryTrack {
+                track_number: track.track_number,
+                num: track.num.clone(),
+                title: track.title.clone(),
+                artist: track.artist.clone(),
+                ar_status: "skipped".to_string(),
+                ar_text: "スキップ".to_string(),
+                verify_status: "na".to_string(),
+                verify_text: "既存保持".to_string(),
+                ratio: String::new(),
+                output_path: Some(out_path.to_string_lossy().to_string()),
+            });
             let _ = app.emit(
                 "rip-progress",
                 RipProgressEvent {
@@ -576,36 +687,101 @@ pub async fn run_rip_job(
             continue;
         }
 
-        // 1. Read raw CDDA PCM sectors from optical drive in 26-sector chunks
-        let total_sectors = track.length_sectors;
-        let mut pcm_data: Vec<u8> = Vec::with_capacity((total_sectors as usize) * CD_SECTOR_SIZE);
-        let chunk_size: u32 = 26;
-        let mut cur_sector: u32 = 0;
-        let track_start = Instant::now();
+        // 1. Read raw CDDA PCM sectors WITH true adjacent-sector read-offset bounds
+        //    + optional ±4 sector margin for AccurateRip cross-pressing verification!
+        let track_samples = (track.length_sectors as usize) * 588;
+        let track_bytes = track_samples * 4;
+        let margin_sectors: i64 = if req.accurate_rip { 4 } else { 0 };
+        let margin_samples: usize = (margin_sectors as usize) * 588;
 
-        while cur_sector < total_sectors {
-            if cancel_flag.load(Ordering::Relaxed) {
-                return Err("ユーザーによってリッピングが中止されました".to_string());
+        let start_raw_sample: i64 = (track.start_lba as i64) * 588 + (req.read_offset as i64);
+        let want_first_sample: i64 = start_raw_sample - (margin_samples as i64);
+        let want_end_sample: i64 = start_raw_sample + (track_samples as i64) + (margin_samples as i64);
+
+        let read_start_lba: i64 = want_first_sample.div_euclid(588);
+        let read_end_lba: i64 = (want_end_sample - 1).div_euclid(588) + 1;
+        let total_read_sectors: u32 = (read_end_lba - read_start_lba).max(1) as u32;
+        let base_idx: usize = (start_raw_sample - read_start_lba * 588) as usize;
+
+        let is_first = track.track_number == 1;
+        let is_last = track.track_number == req.total_tracks_on_disc;
+        let ar_idx = (track.track_number as usize).saturating_sub(1);
+        let track_ar_entries = ar_db.get(ar_idx);
+
+        let read_track_pass = |force_cache_flush: bool| -> Result<Vec<u8>, String> {
+            let mut buf: Vec<u8> = Vec::with_capacity((total_read_sectors as usize) * CD_SECTOR_SIZE);
+            let chunk_size: u32 = 26;
+            let mut cur_sector: u32 = 0;
+            let track_start = Instant::now();
+
+            while cur_sector < total_read_sectors {
+                if cancel_flag.load(Ordering::Relaxed) {
+                    return Err("ユーザーによってリッピングが中止されました".to_string());
+                }
+                let count = (total_read_sectors - cur_sector).min(chunk_size);
+                let lba_signed = read_start_lba + (cur_sector as i64);
+
+                let (chunk, retried) = read_audio_sectors_padded(
+                    &req.drive_letter,
+                    lba_signed,
+                    count,
+                    req.disc_leadout_lba,
+                    req.accurate_rip,
+                    force_cache_flush,
+                )?;
+                buf.extend_from_slice(&chunk);
+                cur_sector += count;
+
+                let pct = ((cur_sector as f64 / total_read_sectors.max(1) as f64) * 100.0).min(100.0) as u8;
+                let elapsed = track_start.elapsed().as_secs_f64().max(0.05);
+                let audio_secs = (cur_sector as f64) / (SECTORS_PER_SECOND as f64);
+                let speed_x = audio_secs / elapsed;
+
+                let _ = app.emit(
+                    "rip-progress",
+                    RipProgressEvent {
+                        track_number: track.track_number,
+                        status: if retried || force_cache_flush {
+                            "retry".into()
+                        } else {
+                            "reading".into()
+                        },
+                        progress: pct,
+                        speed: format!("{:.1}x", speed_x),
+                        ratio: String::new(),
+                        ar_status: String::new(),
+                        ar_text: String::new(),
+                        verify_status: String::new(),
+                        verify_text: String::new(),
+                        output_path: None,
+                        error: None,
+                    },
+                );
             }
-            let count = (total_sectors - cur_sector).min(chunk_size);
-            let lba = track.start_lba + cur_sector;
+            Ok(buf)
+        };
 
-            let (chunk, retried) = read_audio_sectors(&req.drive_letter, lba, count, req.accurate_rip)?;
-            pcm_data.extend_from_slice(&chunk);
-            cur_sector += count;
+        let mut raw_buf = read_track_pass(false)?;
+        let (mut crc, mut ar_status, mut ar_text, mut matched_p_off) = evaluate_ar(
+            &raw_buf,
+            base_idx,
+            track_samples,
+            margin_samples,
+            is_first,
+            is_last,
+            track_ar_entries,
+            req.accurate_rip,
+        );
 
-            let pct = ((cur_sector as f64 / total_sectors.max(1) as f64) * 100.0).min(100.0) as u8;
-            let elapsed = track_start.elapsed().as_secs_f64().max(0.05);
-            let audio_secs = (cur_sector as f64) / (SECTORS_PER_SECOND as f64);
-            let speed_x = audio_secs / elapsed;
-
+        // If registered in AccurateRip DB yet mismatched on Pass 1, perform 1 cache-busted re-read pass!
+        if req.accurate_rip && ar_status == "mismatch" {
             let _ = app.emit(
                 "rip-progress",
                 RipProgressEvent {
                     track_number: track.track_number,
-                    status: if retried { "retry".into() } else { "reading".into() },
-                    progress: pct,
-                    speed: format!("{:.1}x", speed_x),
+                    status: "retry".into(),
+                    progress: 0,
+                    speed: "キャッシュ回避再読込".into(),
                     ratio: String::new(),
                     ar_status: String::new(),
                     ar_text: String::new(),
@@ -615,38 +791,41 @@ pub async fn run_rip_job(
                     error: None,
                 },
             );
+            if let Ok(retry_buf) = read_track_pass(true) {
+                let (rcrc, rstatus, rtext, rp_off) = evaluate_ar(
+                    &retry_buf,
+                    base_idx,
+                    track_samples,
+                    margin_samples,
+                    is_first,
+                    is_last,
+                    track_ar_entries,
+                    req.accurate_rip,
+                );
+                if rstatus == "accurate" {
+                    raw_buf = retry_buf;
+                    crc = rcrc;
+                    ar_status = rstatus;
+                    ar_text = format!("{} (再読込救済)", rtext);
+                    matched_p_off = rp_off;
+                }
+            }
         }
 
-        // Apply sample read-offset shift if non-zero
-        let offset_bytes = (req.read_offset.unsigned_abs() as usize) * 4;
-        if req.read_offset > 0 && offset_bytes < pcm_data.len() {
-            pcm_data.drain(0..offset_bytes);
-            pcm_data.resize(pcm_data.len() + offset_bytes, 0);
-        } else if req.read_offset < 0 && offset_bytes < pcm_data.len() {
-            let orig_len = pcm_data.len();
-            let mut shifted = vec![0u8; offset_bytes];
-            shifted.extend_from_slice(&pcm_data[..orig_len - offset_bytes]);
-            pcm_data = shifted;
+        if let Some(p_off) = matched_p_off {
+            if p_off != 0 {
+                pressing_offsets_seen.push(p_off);
+            }
+        }
+        match ar_status.as_str() {
+            "accurate" => accurate_count += 1,
+            "mismatch" => mismatch_count += 1,
+            "unregistered" => unregistered_count += 1,
+            _ => {}
         }
 
-        // Compute AccurateRip v2 CRC (Independent of Encoder Verify!)
-        let is_first = track.track_number == 1;
-        let is_last = track.track_number == req.total_tracks_on_disc;
-        let crc = compute_accuraterip_v2_crc(&pcm_data, is_first, is_last);
-        let ar_idx = (track.track_number as usize).saturating_sub(1);
-        let track_ar_entries = ar_db.get(ar_idx);
-        let ar_match = track_ar_entries
-            .and_then(|list| list.iter().find(|&&(db_crc, _)| db_crc == crc));
-
-        let (ar_status, ar_text) = if !req.accurate_rip {
-            ("disabled".to_string(), "AR OFF".to_string())
-        } else if let Some(&(_, conf)) = ar_match {
-            ("accurate".to_string(), format!("AR ✓({})", conf))
-        } else if track_ar_entries.map(|l| l.is_empty()).unwrap_or(true) {
-            ("unregistered".to_string(), "AR 未登録".to_string())
-        } else {
-            ("mismatch".to_string(), "AR 不一致".to_string())
-        };
+        // Extract exact Read-Offset-corrected PCM bytes (zero artificial silence at internal track boundaries!)
+        let pcm_data: &[u8] = &raw_buf[base_idx * 4..base_idx * 4 + track_bytes];
 
         // 2. Encode via stdin WAV pipe to flac.exe / external plugin
         let _ = app.emit(
@@ -726,8 +905,10 @@ pub async fn run_rip_job(
 
         // Independent Encoder Verify status
         let (verify_status, verify_text) = if has_encoder_verify {
+            verify_ok_count += 1;
             ("ok".to_string(), "Verify ✓".to_string())
         } else if preset.lossless {
+            verify_ok_count += 1;
             ("ok".to_string(), "Lossless".to_string())
         } else {
             ("na".to_string(), "Lossy".to_string())
@@ -771,7 +952,7 @@ pub async fn run_rip_job(
         let ratio_str = format!("{:.1}%", ratio_pct);
 
         log_lines.push(format!(
-            "Track {} | {:<28} | CRC:{:08X} | {:<10} | {:<8} | {} {}",
+            "Track {} | {:<28} | CRC:{:08X} | {:<18} | {:<8} | {} {}",
             track.num,
             track.title.chars().take(28).collect::<String>(),
             crc,
@@ -789,6 +970,19 @@ pub async fn run_rip_job(
                 fname.to_string(),
             ));
         }
+
+        history_tracks.push(RipHistoryTrack {
+            track_number: track.track_number,
+            num: track.num.clone(),
+            title: track.title.clone(),
+            artist: track.artist.clone(),
+            ar_status: ar_status.clone(),
+            ar_text: ar_text.clone(),
+            verify_status: verify_status.clone(),
+            verify_text: verify_text.clone(),
+            ratio: ratio_str.clone(),
+            output_path: Some(out_path.to_string_lossy().to_string()),
+        });
 
         let _ = app.emit(
             "rip-progress",
@@ -844,7 +1038,7 @@ pub async fn run_rip_job(
         cue.push_str(&format!("REM GENRE \"{}\"\r\n", req.genre));
         cue.push_str(&format!("REM DATE {}\r\n", req.year));
         cue.push_str(&format!("REM DISCID {}\r\n", req.cddb_disc_id.to_uppercase()));
-        cue.push_str("REM COMMENT \"DiscSheet 0.7.1\"\r\n");
+        cue.push_str("REM COMMENT \"DiscSheet 0.7.2\"\r\n");
         cue.push_str(&format!("PERFORMER \"{}\"\r\n", req.album_artist.replace('"', "'")));
         cue.push_str(&format!("TITLE \"{}\"\r\n", req.album.replace('"', "'")));
         for (num, title, artist, fname) in &cue_entries {
@@ -860,11 +1054,27 @@ pub async fn run_rip_job(
         }
     }
 
+    // If multiple tracks matched at the same non-zero pressing offset, add a helpful Read Offset hint
+    if pressing_offsets_seen.len() >= 2 {
+        let first_off = pressing_offsets_seen[0];
+        if pressing_offsets_seen.iter().all(|&o| o == first_off) {
+            log_lines.push(format!(
+                "Hint:      全一致曲が別プレスオフセット {:+} で照合されました（別プレス盤か、ドライブの Read Offset 候補 {:+} の可能性があります）",
+                first_off,
+                req.read_offset + first_off
+            ));
+        }
+    }
+
     let elapsed = start_all.elapsed().as_secs_f64();
     log_lines.push("--------------------------------------------------------------------------------".to_string());
     if let Some(ref cp) = cue_path_str {
         log_lines.push(format!("CUE Sheet: {}", cp));
     }
+    log_lines.push(format!(
+        "Summary:   AccurateRip 一致 {} / 不一致 {} / 未登録 {} | Verify OK {}",
+        accurate_count, mismatch_count, unregistered_count, verify_ok_count
+    ));
     log_lines.push(format!(
         "Result:    {} ripped, {} skipped ({} total) in {:.1}s.",
         completed,
@@ -879,6 +1089,31 @@ pub async fn run_rip_job(
         &log_text,
     );
 
+    // Save persistent rip history BEFORE ejecting so results are NEVER lost on auto-eject!
+    let history_entry = RipHistoryEntry {
+        id: format!("rip-{}", Local::now().timestamp_millis()),
+        timestamp: rip_timestamp,
+        album: req.album.clone(),
+        album_artist: req.album_artist.clone(),
+        disc: req.disc.clone(),
+        cddb_disc_id: req.cddb_disc_id.clone(),
+        drive_label: req.drive_label.clone(),
+        read_offset: req.read_offset,
+        codec_name: preset.short_name.clone(),
+        output_dir: last_output_dir.to_string_lossy().to_string(),
+        cue_path: cue_path_str.clone(),
+        completed_tracks: completed,
+        skipped_tracks: skipped,
+        accurate_count,
+        mismatch_count,
+        unregistered_count,
+        verify_ok_count,
+        replay_gain_applied,
+        tracks: history_tracks,
+        log_text: log_text.clone(),
+    };
+    let _ = append_rip_history(history_entry.clone());
+
     let mut ejected = false;
     if req.auto_eject {
         ejected = eject_drive(&req.drive_letter).is_ok();
@@ -892,5 +1127,6 @@ pub async fn run_rip_job(
         skipped_tracks: skipped,
         ejected,
         replay_gain_applied,
+        history_entry: Some(history_entry),
     })
 }

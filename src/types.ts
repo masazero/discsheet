@@ -218,6 +218,52 @@ export interface RipProgressEvent {
   error?: string | null;
 }
 
+export interface OffsetCalibrationResult {
+  driveLabel: string;
+  detectedOffset: number;
+  currentOffset: number;
+  matchedTracks: number;
+  checkedTracks: number;
+  confidence: number;
+  message: string;
+}
+
+export interface RipHistoryTrack {
+  trackNumber: number;
+  num: string;
+  title: string;
+  artist: string;
+  arStatus: string;
+  arText: string;
+  verifyStatus: string;
+  verifyText: string;
+  ratio: string;
+  outputPath?: string | null;
+}
+
+export interface RipHistoryEntry {
+  id: string;
+  timestamp: string;
+  album: string;
+  albumArtist: string;
+  disc: string;
+  cddbDiscId: string;
+  driveLabel: string;
+  readOffset: number;
+  codecName: string;
+  outputDir: string;
+  cuePath?: string | null;
+  completedTracks: number;
+  skippedTracks: number;
+  accurateCount: number;
+  mismatchCount: number;
+  unregisteredCount: number;
+  verifyOkCount: number;
+  replayGainApplied: boolean;
+  tracks: RipHistoryTrack[];
+  logText: string;
+}
+
 export interface RipCompleteResult {
   outputDir: string;
   logText: string;
@@ -226,6 +272,7 @@ export interface RipCompleteResult {
   skippedTracks: number;
   ejected: boolean;
   replayGainApplied?: boolean;
+  historyEntry?: RipHistoryEntry | null;
 }
 
 export interface ExistingFileCheckTrack {

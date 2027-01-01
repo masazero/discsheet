@@ -3,10 +3,13 @@ import {
   applyReplayGainFlac,
   audioFileToSrc,
   autoFetchCover,
+  calibrateDriveOffset,
   cancelCdRip,
   checkDriveMediaState,
   checkExistingRipFiles,
   checkForUpdates,
+  clearRipHistory,
+  deleteRipHistoryEntry,
   downloadAndInstallUpdate,
   ejectOpticalDrive,
   fetchCoverResized,
@@ -22,6 +25,7 @@ import {
   listEncoders,
   listOpticalDrives,
   loadAppSettings,
+  loadRipHistory,
   lookupCdMetadata,
   onRipProgress,
   onUpdateProgress,
@@ -53,6 +57,8 @@ import type {
   EncoderPreset,
   LyricsQueryItem,
   MetadataCandidate,
+  OffsetCalibrationResult,
+  RipHistoryEntry,
   SortReadingItem,
   SteSaveItem,
   SteTrack,
@@ -334,6 +340,19 @@ export default function App() {
   const [optReadOffsetOverride, setOptReadOffsetOverride] = useState<string>(
     typeof initCfg.optReadOffsetOverride === 'string' ? initCfg.optReadOffsetOverride : ''
   );
+  const [driveOffsets, setDriveOffsets] = useState<Record<string, number>>(() => {
+    const raw = initCfg.driveOffsets;
+    if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+      const out: Record<string, number> = {};
+      for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+        if (typeof v === 'number' && Number.isFinite(v)) out[k] = Math.trunc(v);
+      }
+      return out;
+    }
+    return {};
+  });
+  const [calibratingOffset, setCalibratingOffset] = useState<boolean>(false);
+  const [calibrationResult, setCalibrationResult] = useState<OffsetCalibrationResult | null>(null);
   const [optSortScript, setOptSortScript] = useState<'hiragana' | 'katakana'>(
     initCfg.optSortScript === 'katakana' ? 'katakana' : 'hiragana'
   );
@@ -398,11 +417,16 @@ export default function App() {
   const [replaceText, setReplaceText] = useState('');
   const [replaceScope, setReplaceScope] = useState<'all' | ColKey>('all');
 
-  // Ripping state
+  // Ripping state + post-eject result retention + persistent rip history
   const [ripping, setRipping] = useState(false);
   const [lastLogText, setLastLogText] = useState('');
   const [lastOutputDir, setLastOutputDir] = useState('');
   const [statusMsg, setStatusMsg] = useState('');
+  const [cdEjectedWithResults, setCdEjectedWithResults] = useState(false);
+  const cdHasRipResultsRef = useRef(false);
+  const [ripHistory, setRipHistory] = useState<RipHistoryEntry[]>([]);
+  const [selectedHistoryId, setSelectedHistoryId] = useState<string | null>(null);
+  const [historyViewTab, setHistoryViewTab] = useState<'tracks' | 'log'>('tracks');
 
   // Modals & Drawers
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -433,7 +457,7 @@ export default function App() {
   const [organizing, setOrganizing] = useState(false);
 
   // Software Version & Auto-Updater state
-  const [appVersion, setAppVersion] = useState<string>('0.7.1');
+  const [appVersion, setAppVersion] = useState<string>('0.7.2');
   const [updaterConfig, setUpdaterConfig] = useState<UpdaterConfigStatus>({
     hasToken: false,
     repo: 'masazero/discsheet',
@@ -817,6 +841,8 @@ export default function App() {
   const scanDrive = useCallback(
     async (driveLetter: string) => {
       if (!driveLetter) return;
+      cdHasRipResultsRef.current = false;
+      setCdEjectedWithResults(false);
       setCdPhase('reading_toc');
       setDbCandidates([]);
       setCdCoverUrl(null);
@@ -924,7 +950,7 @@ export default function App() {
     setCdPhase('detecting_drives');
     setStatusMsg('光学ドライブとエンコーダを確認中...');
     try {
-      const [saved, musicDir, encDir, encList, drvList, expMenu, startupPaths] = await Promise.all([
+      const [saved, musicDir, encDir, encList, drvList, expMenu, startupPaths, histList] = await Promise.all([
         loadAppSettings(),
         getDefaultMusicDir(),
         getEncodersDir(),
@@ -932,9 +958,16 @@ export default function App() {
         listOpticalDrives(),
         getExplorerMenuStatus(),
         getStartupOpenPaths(),
+        loadRipHistory(),
       ]);
 
       setExplorerMenuEnabled(expMenu);
+      setRipHistory(histList);
+      if (histList.length > 0) {
+        setSelectedHistoryId((prev) => prev || histList[0].id);
+        setLastLogText((prev) => prev || histList[0].logText);
+        setLastOutputDir((prev) => prev || histList[0].outputDir);
+      }
 
       let savedOutputDir = '';
       let savedCodecId = '';
@@ -960,6 +993,13 @@ export default function App() {
           setOptExistingPolicy(saved.optExistingPolicy);
         }
         if (typeof saved.optReadOffsetOverride === 'string') setOptReadOffsetOverride(saved.optReadOffsetOverride);
+        if (saved.driveOffsets && typeof saved.driveOffsets === 'object' && !Array.isArray(saved.driveOffsets)) {
+          const restoredOffsets: Record<string, number> = {};
+          for (const [k, v] of Object.entries(saved.driveOffsets as Record<string, unknown>)) {
+            if (typeof v === 'number' && Number.isFinite(v)) restoredOffsets[k] = Math.trunc(v);
+          }
+          setDriveOffsets(restoredOffsets);
+        }
         if (saved.optSortScript === 'hiragana' || saved.optSortScript === 'katakana') {
           setOptSortScript(saved.optSortScript);
         }
@@ -1081,13 +1121,19 @@ export default function App() {
           await scanDrive(selectedDrive);
         } else if (!st.hasAudioCd && prevId) {
           lastKnownDiscIdRef.current = '';
-          setToc(null);
-          setCdTracks([]);
-          setCdBaseline([]);
-          setDbCandidates([]);
-          setCdPhase('no_disc');
-          setCdCoverMeta('CD未挿入');
-          setStatusMsg('CDが排出されました（次のCDを挿入すると自動で読み込みます）');
+          if (cdHasRipResultsRef.current) {
+            // Keep completed rip results visible on screen after eject until the next CD is inserted!
+            setCdEjectedWithResults(true);
+            setStatusMsg('取込完了済みの結果を保持中（CD排出済）— 次のCDを挿入すると自動で切り替わります');
+          } else {
+            setToc(null);
+            setCdTracks([]);
+            setCdBaseline([]);
+            setDbCandidates([]);
+            setCdPhase('no_disc');
+            setCdCoverMeta('CD未挿入');
+            setStatusMsg('CDが排出されました（次のCDを挿入すると自動で読み込みます）');
+          }
         }
       } catch {
         // ignore transient drive busy states
@@ -1098,7 +1144,7 @@ export default function App() {
     return () => window.clearInterval(timer);
   }, [optAutoDetectCd, mode, selectedDrive, ripping, cdLoading, scanDrive, showToast]);
 
-  // Auto-save all user preferences (including visible tag columns!) to %APPDATA%\DiscSheet\settings.json & localStorage
+  // Auto-save all user preferences (including visible tag columns & calibrated drive offsets!) to %APPDATA%\DiscSheet\settings.json & localStorage
   useEffect(() => {
     if (!settingsLoadedRef.current) return;
     const timer = window.setTimeout(() => {
@@ -1117,6 +1163,7 @@ export default function App() {
         optCoverMaxDim,
         optExistingPolicy,
         optReadOffsetOverride,
+        driveOffsets,
         optSortScript,
         optSortUseWiki,
         optReplayGain,
@@ -1143,6 +1190,7 @@ export default function App() {
     optCoverMaxDim,
     optExistingPolicy,
     optReadOffsetOverride,
+    driveOffsets,
     optSortScript,
     optSortUseWiki,
     optReplayGain,
@@ -1531,7 +1579,12 @@ export default function App() {
     }
 
     const parsedManualOffset = optReadOffsetOverride.trim() !== '' ? parseInt(optReadOffsetOverride.trim(), 10) : NaN;
-    const effectiveReadOffset = Number.isFinite(parsedManualOffset) ? parsedManualOffset : toc.readOffset;
+    const calibratedForDrive = driveOffsets[toc.driveLabel];
+    const effectiveReadOffset = Number.isFinite(parsedManualOffset)
+      ? parsedManualOffset
+      : typeof calibratedForDrive === 'number'
+      ? calibratedForDrive
+      : toc.readOffset;
 
     const targetNums = new Set(targets.map((t) => t.trackNumber));
     setRipping(true);
@@ -1566,6 +1619,7 @@ export default function App() {
         arId1: toc.arId1,
         arId2: toc.arId2,
         totalTracksOnDisc: toc.tracks.length,
+        discLeadoutLba: toc.leadoutLba,
         codecId,
         threads,
         outputBaseDir,
@@ -1610,6 +1664,17 @@ export default function App() {
 
       setLastLogText(res.logText);
       setLastOutputDir(res.outputDir);
+      cdHasRipResultsRef.current = true;
+      if (res.historyEntry) {
+        const entry = res.historyEntry;
+        setRipHistory((prev) => [entry, ...prev.filter((h) => h.id !== entry.id)].slice(0, 200));
+        setSelectedHistoryId(entry.id);
+      }
+      if (res.ejected) {
+        // Keep completed rip results visible on screen after auto-eject until next disc is inserted!
+        lastKnownDiscIdRef.current = '';
+        setCdEjectedWithResults(true);
+      }
       const skipSuffix = res.skippedTracks > 0 ? ` / 既存スキップ ${res.skippedTracks}曲` : '';
       const rgSuffix = res.replayGainApplied ? ' · ReplayGain済' : '';
 
@@ -1633,14 +1698,14 @@ export default function App() {
 
       setStatusMsg(
         res.ejected
-          ? `完了 (${res.completedTracks}曲${skipSuffix}${rgSuffix}) · トレイ排出済`
+          ? `完了 (${res.completedTracks}曲${skipSuffix}${rgSuffix}) · トレイ排出済（結果を保持表示中）`
           : `完了 (${res.completedTracks}曲${skipSuffix}${rgSuffix})`
       );
       showToast(
         totDisc > 1 && curDisc < totDisc
           ? `Disc ${curDisc}/${totDisc} 完了${rgSuffix}！Disc ${curDisc + 1}/${totDisc} を挿入すると情報を引き継いで自動読込します`
           : res.ejected
-          ? `${res.completedTracks}曲のリッピング完了${skipSuffix}${rgSuffix}！トレイを排出しました`
+          ? `${res.completedTracks}曲のリッピング完了${skipSuffix}${rgSuffix}！結果はそのまま確認・履歴閲覧できます`
           : `${res.completedTracks}曲のリッピングが完了しました${skipSuffix}${rgSuffix}`,
         'accurate'
       );
@@ -1649,6 +1714,43 @@ export default function App() {
       showToast(String(err), 'fault');
     } finally {
       setRipping(false);
+    }
+  };
+
+  // Clear retained post-eject rip results manually
+  const handleClearEjectedResults = () => {
+    cdHasRipResultsRef.current = false;
+    setCdEjectedWithResults(false);
+    lastKnownDiscIdRef.current = '';
+    setToc(null);
+    setCdTracks([]);
+    setCdBaseline([]);
+    setDbCandidates([]);
+    setCdPhase('no_disc');
+    setCdCoverMeta('CD未挿入');
+    setStatusMsg('音楽CDを光学ドライブに挿入すると自動検知して読み込みます');
+  };
+
+  // Auto-calibrate optical drive Read Offset via AccurateRip frame-450 offset CRC
+  const handleCalibrateDriveOffset = async () => {
+    if (!selectedDrive || calibratingOffset || ripping) return;
+    setCalibratingOffset(true);
+    setCalibrationResult(null);
+    setStatusMsg('市販CDからドライブの正確な Read Offset を自動検出中...');
+    try {
+      const res = await calibrateDriveOffset(selectedDrive);
+      setCalibrationResult(res);
+      setDriveOffsets((prev) => ({ ...prev, [res.driveLabel]: res.detectedOffset }));
+      // Clear manual override so the newly calibrated per-drive offset takes effect immediately
+      setOptReadOffsetOverride('');
+      setStatusMsg(res.message);
+      showToast(`${res.message}（自動保存しました）`, 'accurate');
+    } catch (err) {
+      const msg = String(err);
+      setStatusMsg(`オフセット検出失敗: ${msg}`);
+      showToast(msg, 'retry');
+    } finally {
+      setCalibratingOffset(false);
     }
   };
 
@@ -2880,9 +2982,18 @@ export default function App() {
                 未完了のみ選択 ({unfinishedCount})
               </button>
             )}
-            {lastLogText && (
-              <button className="ds-btn ds-btn-subtle text-xs" onClick={() => setLogModalOpen(true)}>
-                検証ログ
+            {(ripHistory.length > 0 || lastLogText) && (
+              <button
+                className="ds-btn ds-btn-subtle text-xs"
+                onClick={() => {
+                  if (ripHistory.length > 0 && !selectedHistoryId) {
+                    setSelectedHistoryId(ripHistory[0].id);
+                  }
+                  setLogModalOpen(true);
+                }}
+                title="過去のリッピング結果・AccurateRip/Verifyステータス・ログを確認します（自動保存）"
+              >
+                履歴・ログ{ripHistory.length > 0 ? ` (${ripHistory.length})` : ''}
               </button>
             )}
             {lastOutputDir && (
@@ -3631,6 +3742,54 @@ export default function App() {
               </div>
             </div>
           )}
+          {mode === 'cd' && cdEjectedWithResults && cdTracks.length > 0 && (
+            <div
+              className="shrink-0 flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 border-b text-[12px]"
+              style={{ background: 'var(--accurate-soft)', borderColor: 'var(--hairline)', color: 'var(--accurate)' }}
+            >
+              <div className="flex items-center gap-2 min-w-0">
+                <span className="w-2 h-2 rounded-full shrink-0" style={{ background: 'var(--accurate)' }} />
+                <span className="truncate font-medium">
+                  取込完了済みの結果を表示中（CD排出済 · 履歴に自動保存済）— 次のCDを挿入すると自動で切り替わります
+                </span>
+              </div>
+              <div className="flex items-center gap-1.5 shrink-0">
+                {lastOutputDir && (
+                  <button
+                    className="ds-btn ds-btn-subtle text-[11px] h-6 px-2"
+                    onClick={() => openFolderInExplorer(lastOutputDir)}
+                  >
+                    出力先を開く
+                  </button>
+                )}
+                {lastOutputDir && (
+                  <button
+                    className="ds-btn ds-btn-subtle text-[11px] h-6 px-2"
+                    onClick={() => openPathsInSte([lastOutputDir])}
+                    title="取り込んだフォルダをタグ編集 (STE) モードで開きます"
+                  >
+                    STEでタグ編集
+                  </button>
+                )}
+                <button
+                  className="ds-btn ds-btn-subtle text-[11px] h-6 px-2"
+                  onClick={() => {
+                    if (ripHistory.length > 0) setSelectedHistoryId(ripHistory[0].id);
+                    setLogModalOpen(true);
+                  }}
+                >
+                  履歴・ログ
+                </button>
+                <button
+                  className="ds-btn ds-btn-subtle text-[11px] h-6 px-2"
+                  onClick={handleClearEjectedResults}
+                  title="結果表示をクリアしてCD待機画面に戻します（履歴には残ります）"
+                >
+                  クリア
+                </button>
+              </div>
+            </div>
+          )}
 
           {/* Spreadsheet Grid */}
           <div
@@ -4211,16 +4370,18 @@ export default function App() {
               <span className="w-1.5 h-1.5 rounded-full" style={{ background: 'var(--accurate)' }} />
               <span>
                 {activeDriveObj
-                  ? `AR v2 · Offset ${
+                  ? `AR v1/v2 · Offset ${
                       optReadOffsetOverride.trim() !== ''
                         ? `${Number(optReadOffsetOverride) >= 0 ? '+' : ''}${optReadOffsetOverride}手動`
-                        : `${activeDriveObj.readOffset >= 0 ? '+' : ''}${activeDriveObj.readOffset}${activeDriveObj.offsetVerified ? '自動' : '既定'}`
+                        : typeof driveOffsets[activeDriveObj.label] === 'number'
+                        ? `${driveOffsets[activeDriveObj.label] >= 0 ? '+' : ''}${driveOffsets[activeDriveObj.label]}実測済`
+                        : `${activeDriveObj.readOffset >= 0 ? '+' : ''}${activeDriveObj.readOffset}${activeDriveObj.offsetVerified ? 'DB' : '既定'}`
                     }${activeDriveObj.firmware ? ` · FW ${activeDriveObj.firmware}` : ''}${
                       activeDriveObj.busType ? ` · ${activeDriveObj.busType}` : ''
                     }${activeDriveObj.c2Pointers ? ' · C2' : ''}${
                       activeDriveObj.accurateStream ? ' · AS' : ''
                     }`
-                  : 'AR v2 待機'}
+                  : 'AR v1/v2 待機'}
               </span>
             </button>
           ) : (
@@ -4465,15 +4626,31 @@ export default function App() {
                   </select>
                 </div>
                 <div className="flex items-center justify-between gap-2">
-                  <span title="空欄時はドライブDBの自動値を使用。未登録ドライブでAR不一致になる場合、機種のRead Offsetを入力できます">
-                    Read Offset 手動補正
+                  <span title="空欄時は実測済みまたはドライブDBの自動値を使用。市販音楽CDを1枚入れて「自動検出」を押すと正確な値を実測保存できます">
+                    Read Offset 補正
                   </span>
-                  <input
-                    className="ds-input ds-mono w-28 text-right"
-                    placeholder={activeDriveObj ? `自動 (${activeDriveObj.readOffset >= 0 ? '+' : ''}${activeDriveObj.readOffset})` : '自動'}
-                    value={optReadOffsetOverride}
-                    onChange={(e) => setOptReadOffsetOverride(e.target.value)}
-                  />
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      className="ds-input ds-mono w-24 text-right"
+                      placeholder={
+                        activeDriveObj
+                          ? typeof driveOffsets[activeDriveObj.label] === 'number'
+                            ? `実測 (${driveOffsets[activeDriveObj.label] >= 0 ? '+' : ''}${driveOffsets[activeDriveObj.label]})`
+                            : `DB (${activeDriveObj.readOffset >= 0 ? '+' : ''}${activeDriveObj.readOffset})`
+                          : '自動'
+                      }
+                      value={optReadOffsetOverride}
+                      onChange={(e) => setOptReadOffsetOverride(e.target.value)}
+                    />
+                    <button
+                      className="ds-btn ds-btn-subtle text-[11px] h-7 px-2 shrink-0"
+                      disabled={!selectedDrive || calibratingOffset || ripping}
+                      onClick={handleCalibrateDriveOffset}
+                      title="挿入中の市販音楽CDからドライブの正確な Read Offset を自動検出して保存します"
+                    >
+                      {calibratingOffset ? '検出中...' : '自動検出'}
+                    </button>
+                  </div>
                 </div>
                 <label className="flex items-center justify-between cursor-pointer">
                   <span>CD挿入を自動検知して読込</span>
@@ -4851,24 +5028,251 @@ export default function App() {
         </div>
       )}
 
-      {/* LOG MODAL */}
-      {logModalOpen && (
-        <div className="fixed inset-0 z-40 flex items-center justify-center p-4" style={{ background: 'rgba(0,0,0,0.56)' }}>
-          <div className="w-full max-w-2xl rounded-lg border overflow-hidden" style={{ background: 'var(--deck)', borderColor: 'var(--hairline-strong)', boxShadow: 'var(--panel-shadow)' }}>
-            <div className="h-11 flex items-center justify-between px-4 border-b" style={{ borderColor: 'var(--hairline)' }}>
-              <span className="text-[13px] font-semibold">AccurateRip v2 &amp; エンコード検証ログ</span>
-              <button className="ds-btn px-2" onClick={() => setLogModalOpen(false)}>✕</button>
-            </div>
-            <pre className="p-4 text-[11.5px] ds-mono overflow-auto max-h-[60vh] leading-relaxed m-0" style={{ background: 'var(--tray-inset)', color: 'var(--ink-secondary)' }}>
-              {lastLogText}
-            </pre>
-            <div className="px-4 py-2.5 border-t flex justify-end gap-2" style={{ borderColor: 'var(--hairline)' }}>
-              <button className="ds-btn ds-btn-subtle" onClick={() => { navigator.clipboard?.writeText(lastLogText); showToast('ログをコピーしました'); }}>コピー</button>
-              <button className="ds-btn ds-btn-primary h-8 text-xs" onClick={() => setLogModalOpen(false)}>閉じる</button>
+      {/* RIP HISTORY & ACCURATERIP LOG MODAL */}
+      {logModalOpen && (() => {
+        const activeEntry =
+          ripHistory.find((h) => h.id === selectedHistoryId) || ripHistory[0] || null;
+        const displayLog = activeEntry ? activeEntry.logText : lastLogText;
+        return (
+          <div className="fixed inset-0 z-40 flex items-center justify-center p-4" style={{ background: 'rgba(0,0,0,0.56)' }}>
+            <div
+              className="w-full max-w-4xl h-[78vh] rounded-lg border overflow-hidden flex flex-col"
+              style={{ background: 'var(--deck)', borderColor: 'var(--hairline-strong)', boxShadow: 'var(--panel-shadow)' }}
+            >
+              <div className="h-11 shrink-0 flex items-center justify-between px-4 border-b" style={{ borderColor: 'var(--hairline)' }}>
+                <div className="flex items-center gap-2">
+                  <span className="text-[13px] font-semibold">リッピング履歴 &amp; AccurateRip 検証ログ</span>
+                  <span className="text-[11px] ds-mono px-1.5 py-0.5 rounded" style={{ background: 'var(--tray-inset)', color: 'var(--ink-secondary)' }}>
+                    {ripHistory.length}件保存済
+                  </span>
+                </div>
+                <div className="flex items-center gap-2">
+                  {ripHistory.length > 0 && (
+                    <button
+                      className="ds-btn ds-btn-subtle text-[11px] h-7 px-2"
+                      onClick={async () => {
+                        await clearRipHistory();
+                        setRipHistory([]);
+                        setSelectedHistoryId(null);
+                        showToast('リッピング履歴をすべて消去しました');
+                      }}
+                    >
+                      全履歴を消去
+                    </button>
+                  )}
+                  <button className="ds-btn px-2" onClick={() => setLogModalOpen(false)}>✕</button>
+                </div>
+              </div>
+
+              <div className="flex-1 min-h-0 flex flex-col md:flex-row">
+                {/* Left Sidebar: Saved Rip Sessions */}
+                {ripHistory.length > 0 && (
+                  <div
+                    className="w-full md:w-[270px] shrink-0 border-b md:border-b-0 md:border-r overflow-y-auto max-h-[28vh] md:max-h-none"
+                    style={{ background: 'var(--tray-inset)', borderColor: 'var(--hairline)' }}
+                  >
+                    {ripHistory.map((h) => {
+                      const isSel = activeEntry?.id === h.id;
+                      const allGood = h.mismatchCount === 0 && h.accurateCount > 0;
+                      const hasMismatch = h.mismatchCount > 0;
+                      return (
+                        <button
+                          key={h.id}
+                          className="w-full text-left px-3 py-2.5 border-b cursor-pointer transition-colors"
+                          style={{
+                            background: isSel ? 'var(--laser-soft)' : 'transparent',
+                            borderColor: 'var(--hairline)',
+                          }}
+                          onClick={() => setSelectedHistoryId(h.id)}
+                        >
+                          <div className="text-[12px] font-semibold truncate" style={{ color: 'var(--ink-primary)' }}>
+                            {h.album || '(無題アルバム)'}
+                          </div>
+                          <div className="text-[11px] truncate mt-0.5" style={{ color: 'var(--ink-secondary)' }}>
+                            {h.albumArtist || 'Unknown Artist'}
+                          </div>
+                          <div className="flex flex-wrap items-center gap-1 mt-1.5 ds-mono text-[10px]">
+                            <span
+                              className="px-1.5 py-0.5 rounded"
+                              style={{
+                                background: hasMismatch
+                                  ? 'var(--retry-soft)'
+                                  : allGood
+                                  ? 'var(--accurate-soft)'
+                                  : 'var(--hairline-soft)',
+                                color: hasMismatch
+                                  ? 'var(--retry)'
+                                  : allGood
+                                  ? 'var(--accurate)'
+                                  : 'var(--ink-secondary)',
+                              }}
+                            >
+                              AR {h.accurateCount}/{h.completedTracks}
+                              {hasMismatch ? ` · 不一致${h.mismatchCount}` : ''}
+                            </span>
+                            <span
+                              className="px-1.5 py-0.5 rounded"
+                              style={{ background: 'var(--accurate-soft)', color: 'var(--accurate)' }}
+                            >
+                              Verify {h.verifyOkCount}
+                            </span>
+                            <span style={{ color: 'var(--ink-muted)' }}>{h.codecName}</span>
+                          </div>
+                          <div className="text-[10px] ds-mono mt-1" style={{ color: 'var(--ink-muted)' }}>
+                            {h.timestamp} · Offset {h.readOffset >= 0 ? '+' : ''}{h.readOffset}
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {/* Right Pane: Selected Session Detail + Track Table + Full Log */}
+                <div className="flex-1 min-w-0 flex flex-col min-h-0">
+                  {activeEntry ? (
+                    <>
+                      <div className="shrink-0 p-3 border-b space-y-2" style={{ borderColor: 'var(--hairline)', background: 'var(--deck-elevated)' }}>
+                        <div className="flex flex-wrap items-start justify-between gap-2">
+                          <div className="min-w-0">
+                            <div className="text-[13.5px] font-semibold truncate">
+                              {activeEntry.album || '(無題アルバム)'}
+                              {activeEntry.disc ? ` [Disc ${activeEntry.disc}]` : ''}
+                            </div>
+                            <div className="text-[11.5px] truncate" style={{ color: 'var(--ink-secondary)' }}>
+                              {activeEntry.albumArtist} · {activeEntry.timestamp}
+                            </div>
+                          </div>
+                          <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                            <button
+                              className="ds-btn ds-btn-subtle text-[11px] h-7 px-2"
+                              onClick={() => openFolderInExplorer(activeEntry.outputDir)}
+                            >
+                              出力先を開く
+                            </button>
+                            <button
+                              className="ds-btn ds-btn-subtle text-[11px] h-7 px-2"
+                              onClick={() => {
+                                setLogModalOpen(false);
+                                openPathsInSte([activeEntry.outputDir]);
+                              }}
+                            >
+                              STEでタグ編集
+                            </button>
+                            <button
+                              className="ds-btn ds-btn-subtle text-[11px] h-7 px-2"
+                              onClick={async () => {
+                                const updated = await deleteRipHistoryEntry(activeEntry.id);
+                                setRipHistory(updated);
+                                setSelectedHistoryId(updated[0]?.id ?? null);
+                                showToast('選択した履歴を削除しました');
+                              }}
+                            >
+                              削除
+                            </button>
+                          </div>
+                        </div>
+
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] ds-mono">
+                          <div className="flex flex-wrap items-center gap-2" style={{ color: 'var(--ink-secondary)' }}>
+                            <span>ドライブ: {activeEntry.driveLabel}</span>
+                            <span>Offset: {activeEntry.readOffset >= 0 ? '+' : ''}{activeEntry.readOffset}</span>
+                            <span>{activeEntry.codecName}</span>
+                            {activeEntry.replayGainApplied && (
+                              <span style={{ color: 'var(--accurate)' }}>ReplayGain済</span>
+                            )}
+                          </div>
+                          <div className="flex items-center gap-1">
+                            <button
+                              className={`ds-btn text-[11px] h-6 px-2 ${historyViewTab === 'tracks' ? 'ds-btn-primary' : 'ds-btn-subtle'}`}
+                              onClick={() => setHistoryViewTab('tracks')}
+                            >
+                              トラック別結果 ({activeEntry.tracks.length})
+                            </button>
+                            <button
+                              className={`ds-btn text-[11px] h-6 px-2 ${historyViewTab === 'log' ? 'ds-btn-primary' : 'ds-btn-subtle'}`}
+                              onClick={() => setHistoryViewTab('log')}
+                            >
+                              詳細ログ (.log)
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+
+                      {historyViewTab === 'tracks' ? (
+                        <div className="flex-1 overflow-auto" style={{ background: 'var(--tray-inset)' }}>
+                          <table className="w-full text-[11.5px] border-collapse">
+                            <thead>
+                              <tr className="border-b text-left ds-mono text-[10.5px]" style={{ borderColor: 'var(--hairline)', color: 'var(--ink-tertiary)', background: 'var(--deck)' }}>
+                                <th className="py-1.5 px-2.5 w-10">#</th>
+                                <th className="py-1.5 px-2">タイトル</th>
+                                <th className="py-1.5 px-2 w-36">AccurateRip</th>
+                                <th className="py-1.5 px-2 w-24">Verify</th>
+                                <th className="py-1.5 px-2 w-16 text-right">圧縮率</th>
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {activeEntry.tracks.map((tr) => {
+                                const arColor =
+                                  tr.arStatus === 'accurate'
+                                    ? 'var(--accurate)'
+                                    : tr.arStatus === 'mismatch'
+                                    ? 'var(--retry)'
+                                    : 'var(--ink-muted)';
+                                const vColor =
+                                  tr.verifyStatus === 'ok'
+                                    ? 'var(--accurate)'
+                                    : tr.verifyStatus === 'fail'
+                                    ? 'var(--fault)'
+                                    : 'var(--ink-muted)';
+                                return (
+                                  <tr key={`${activeEntry.id}_${tr.trackNumber}`} className="border-b" style={{ borderColor: 'var(--hairline)' }}>
+                                    <td className="py-1.5 px-2.5 ds-mono" style={{ color: 'var(--ink-muted)' }}>{tr.num}</td>
+                                    <td className="py-1.5 px-2 truncate max-w-[240px]" title={tr.title}>{tr.title}</td>
+                                    <td className="py-1.5 px-2 ds-mono font-medium" style={{ color: arColor }}>{tr.arText || '—'}</td>
+                                    <td className="py-1.5 px-2 ds-mono font-medium" style={{ color: vColor }}>{tr.verifyText || '—'}</td>
+                                    <td className="py-1.5 px-2 ds-mono text-right" style={{ color: 'var(--ink-secondary)' }}>{tr.ratio || '—'}</td>
+                                  </tr>
+                                );
+                              })}
+                            </tbody>
+                          </table>
+                        </div>
+                      ) : (
+                        <pre className="flex-1 p-4 text-[11.5px] ds-mono overflow-auto leading-relaxed m-0" style={{ background: 'var(--tray-inset)', color: 'var(--ink-secondary)' }}>
+                          {displayLog}
+                        </pre>
+                      )}
+                    </>
+                  ) : (
+                    <pre className="flex-1 p-4 text-[11.5px] ds-mono overflow-auto leading-relaxed m-0" style={{ background: 'var(--tray-inset)', color: 'var(--ink-secondary)' }}>
+                      {displayLog || 'リッピング履歴はまだありません'}
+                    </pre>
+                  )}
+                </div>
+              </div>
+
+              <div className="shrink-0 px-4 py-2.5 border-t flex justify-between items-center gap-2" style={{ borderColor: 'var(--hairline)' }}>
+                <span className="text-[10.5px] ds-mono truncate" style={{ color: 'var(--ink-muted)' }}>
+                  保存先: %APPDATA%\DiscSheet\rip_history.json（最大200件自動保持 · 各アルバムフォルダにも .log 保存）
+                </span>
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    className="ds-btn ds-btn-subtle"
+                    disabled={!displayLog}
+                    onClick={() => {
+                      navigator.clipboard?.writeText(displayLog);
+                      showToast('ログをコピーしました');
+                    }}
+                  >
+                    ログをコピー
+                  </button>
+                  <button className="ds-btn ds-btn-primary h-8 text-xs" onClick={() => setLogModalOpen(false)}>閉じる</button>
+                </div>
+              </div>
             </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* OPTICAL DRIVE HARDWARE DETAILS MODAL */}
       {driveModalOpen && activeDriveObj && (
@@ -4933,13 +5337,53 @@ export default function App() {
                 <div className="p-2 rounded border" style={{ background: 'var(--tray-inset)', borderColor: 'var(--hairline)' }}>
                   <div className="text-[10px]" style={{ color: 'var(--ink-tertiary)' }}>AccurateRip Read Offset</div>
                   <div className="font-semibold mt-0.5 flex items-center justify-between gap-1">
-                    <span style={{ color: optReadOffsetOverride.trim() !== '' || activeDriveObj.offsetVerified ? 'var(--accurate)' : 'var(--retry)' }}>
+                    <span
+                      style={{
+                        color:
+                          optReadOffsetOverride.trim() !== '' ||
+                          typeof driveOffsets[activeDriveObj.label] === 'number' ||
+                          activeDriveObj.offsetVerified
+                            ? 'var(--accurate)'
+                            : 'var(--retry)',
+                      }}
+                    >
                       {optReadOffsetOverride.trim() !== ''
                         ? `${Number(optReadOffsetOverride) >= 0 ? '+' : ''}${optReadOffsetOverride} samples (手動)`
+                        : typeof driveOffsets[activeDriveObj.label] === 'number'
+                        ? `${driveOffsets[activeDriveObj.label] >= 0 ? '+' : ''}${driveOffsets[activeDriveObj.label]} samples (実測済 ✓)`
                         : `${activeDriveObj.readOffset >= 0 ? '+' : ''}${activeDriveObj.readOffset} samples (${activeDriveObj.offsetVerified ? 'DB登録済' : '未登録/既定'})`}
                     </span>
                   </div>
                 </div>
+              </div>
+
+              {/* AccurateRip Read Offset Auto-Calibration Box */}
+              <div className="p-2.5 rounded-md border space-y-1.5" style={{ background: 'var(--tray-inset)', borderColor: 'var(--hairline)' }}>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div className="text-[11px] font-semibold" style={{ color: 'var(--ink-primary)' }}>
+                      Read Offset 自動キャリブレーション（AR不一致対策）
+                    </div>
+                    <div className="text-[10.5px]" style={{ color: 'var(--ink-tertiary)' }}>
+                      市販の音楽CDを1枚入れた状態で実行すると、このドライブの正確な Read Offset を実測して機種別に自動保存します。
+                    </div>
+                  </div>
+                  <button
+                    className="ds-btn ds-btn-primary h-7 text-[11px] px-2.5 shrink-0"
+                    disabled={!selectedDrive || calibratingOffset || ripping}
+                    onClick={handleCalibrateDriveOffset}
+                  >
+                    {calibratingOffset ? '検出中...' : 'Read Offset 自動検出'}
+                  </button>
+                </div>
+                {calibrationResult && (
+                  <div
+                    className="px-2.5 py-1.5 rounded text-[11px] ds-mono"
+                    style={{ background: 'var(--accurate-soft)', color: 'var(--accurate)' }}
+                  >
+                    ✓ {calibrationResult.message}（保存済み）
+                  </div>
+                )}
               </div>
 
               {/* CD-DA & Multi-Session / CD-Extra Capabilities (SCSI Mode Page 0x2A + GET CONFIGURATION) */}

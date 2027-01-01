@@ -4,7 +4,7 @@ use reqwest::Client;
 use serde_json::Value;
 use std::time::Duration;
 
-const USER_AGENT: &str = "DiscSheet/0.7.1 (https://github.com/masazero/discsheet)";
+const USER_AGENT: &str = "DiscSheet/0.7.2 (https://github.com/masazero/discsheet)";
 
 fn http_client_timeout(secs: u64) -> Result<Client, String> {
     Client::builder()
@@ -1137,14 +1137,21 @@ pub async fn auto_fetch_cover(
     Ok(None)
 }
 
-/// Fetch AccurateRip v2 binary database entry and return map of track_index -> Vec<(crc, confidence)>.
+#[derive(Debug, Clone, Copy)]
+pub struct AccurateRipDbEntry {
+    pub crc: u32,
+    pub offset_crc: u32,
+    pub confidence: u8,
+}
+
+/// Fetch AccurateRip v1/v2 binary database entry and return map of track_index -> Vec<AccurateRipDbEntry>.
 pub async fn fetch_accuraterip_checksums(
     track_count: u8,
     id1: u32,
     id2: u32,
     cddb_id: &str,
-) -> Vec<Vec<(u32, u8)>> {
-    let mut per_track: Vec<Vec<(u32, u8)>> = vec![Vec::new(); track_count as usize];
+) -> Vec<Vec<AccurateRipDbEntry>> {
+    let mut per_track: Vec<Vec<AccurateRipDbEntry>> = vec![Vec::new(); track_count as usize];
     let c = format!("{:08x}", id1);
     let url = format!(
         "http://www.accuraterip.com/accuraterip/{}/{}/{}/dBAR-{:03}-{:08x}-{:08x}-{}.bin",
@@ -1154,7 +1161,7 @@ pub async fn fetch_accuraterip_checksums(
         track_count,
         id1,
         id2,
-        cddb_id
+        cddb_id.to_lowercase()
     );
     let Ok(client) = http_client() else { return per_track };
     let Ok(resp) = client.get(&url).send().await else { return per_track };
@@ -1163,7 +1170,8 @@ pub async fn fetch_accuraterip_checksums(
     }
     let Ok(bytes) = resp.bytes().await else { return per_track };
 
-    // Each chunk: 1 byte track_count, 4 bytes id1, 4 bytes id2, 4 bytes cddb_id, then track_count * (1 byte conf + 4 bytes crc + 4 bytes offset_crc)
+    // Each chunk: 1 byte track_count, 4 bytes id1, 4 bytes id2, 4 bytes cddb_id,
+    // then track_count * (1 byte conf + 4 bytes crc + 4 bytes offset_crc)
     let mut pos = 0usize;
     while pos + 13 <= bytes.len() {
         let tc = bytes[pos] as usize;
@@ -1174,15 +1182,25 @@ pub async fn fetch_accuraterip_checksums(
         }
         for t in 0..tc {
             let off = pos + t * 9;
-            let conf = bytes[off];
+            let confidence = bytes[off];
             let crc = u32::from_le_bytes([
                 bytes[off + 1],
                 bytes[off + 2],
                 bytes[off + 3],
                 bytes[off + 4],
             ]);
+            let offset_crc = u32::from_le_bytes([
+                bytes[off + 5],
+                bytes[off + 6],
+                bytes[off + 7],
+                bytes[off + 8],
+            ]);
             if t < per_track.len() {
-                per_track[t].push((crc, conf));
+                per_track[t].push(AccurateRipDbEntry {
+                    crc,
+                    offset_crc,
+                    confidence,
+                });
             }
         }
         pos += needed;

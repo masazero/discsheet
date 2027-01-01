@@ -56,21 +56,21 @@ pub fn compute_accuraterip_ids(track_starts_lba: &[u32], leadout_lba: u32) -> (u
     (id1, id2)
 }
 
-/// Compute AccurateRip v2 CRC for a single track's raw 16-bit stereo PCM bytes.
-pub fn compute_accuraterip_v2_crc(
+/// Compute BOTH AccurateRip v1 and v2 CRCs for a single track's raw 16-bit stereo PCM bytes.
+/// Returns `(ar_v1_crc, ar_v2_crc)`.
+pub fn compute_accuraterip_crcs(
     pcm_bytes: &[u8],
     is_first_track: bool,
     is_last_track: bool,
-) -> u32 {
+) -> (u32, u32) {
     let total_samples = pcm_bytes.len() / 4; // 4 bytes per stereo 16-bit sample frame
     let skip_start = if is_first_track { 5 * 588 } else { 0 };
     let skip_end = if is_last_track { 5 * 588 } else { 0 };
+    let end_idx = total_samples.saturating_sub(skip_end);
 
-    let mut crc: u32 = 0;
-    for i in 0..total_samples {
-        if i < skip_start || i >= total_samples.saturating_sub(skip_end) {
-            continue;
-        }
+    let mut crc_v1: u32 = 0;
+    let mut crc_v2: u32 = 0;
+    for i in skip_start..end_idx {
         let off = i * 4;
         let sample_u32 = u32::from_le_bytes([
             pcm_bytes[off],
@@ -81,9 +81,92 @@ pub fn compute_accuraterip_v2_crc(
         let mult = (sample_u32 as u64) * ((i + 1) as u64);
         let hi = (mult >> 32) as u32;
         let lo = (mult & 0xFFFF_FFFF) as u32;
-        crc = crc.wrapping_add(lo).wrapping_add(hi);
+        crc_v1 = crc_v1.wrapping_add(lo);
+        crc_v2 = crc_v2.wrapping_add(lo).wrapping_add(hi);
     }
-    crc
+    (crc_v1, crc_v2)
+}
+
+/// Sliding-window AccurateRip frame-450 offset detector (O(1) per sample).
+/// Searches `delta` in `[-max_search .. +max_search]` around `center_sample` for any 588-sample
+/// window whose AR v1 CRC (multiplier 1..=588) matches one of `target_offset_crcs`.
+/// Returns deduplicated `(delta_samples, best_confidence)` sorted by confidence descending.
+pub fn find_frame450_offset_matches(
+    pcm_bytes: &[u8],
+    center_sample: usize,
+    max_search: usize,
+    target_offset_crcs: &[(u32, u8)],
+) -> Vec<(i32, u8)> {
+    const WIN: usize = 588;
+    let total_samples = pcm_bytes.len() / 4;
+    if total_samples < WIN || target_offset_crcs.is_empty() {
+        return Vec::new();
+    }
+
+    // Filter out zero target CRCs (silent frame 450 cannot identify offsets)
+    let targets: Vec<(u32, u8)> = target_offset_crcs
+        .iter()
+        .copied()
+        .filter(|&(c, _)| c != 0)
+        .collect();
+    if targets.is_empty() {
+        return Vec::new();
+    }
+
+    let win_start = center_sample.saturating_sub(max_search);
+    let max_k = total_samples - WIN;
+    let win_end = center_sample.saturating_add(max_search).min(max_k);
+    if win_start > win_end {
+        return Vec::new();
+    }
+
+    let sample_at = |idx: usize| -> u32 {
+        let off = idx * 4;
+        u32::from_le_bytes([
+            pcm_bytes[off],
+            pcm_bytes[off + 1],
+            pcm_bytes[off + 2],
+            pcm_bytes[off + 3],
+        ])
+    };
+
+    // Initial window [win_start .. win_start + 588)
+    let mut w: u32 = 0;
+    let mut s: u32 = 0;
+    for j in 0..WIN {
+        let x = sample_at(win_start + j);
+        s = s.wrapping_add(x);
+        w = w.wrapping_add(x.wrapping_mul((j + 1) as u32));
+    }
+
+    let mut matches: std::collections::HashMap<i32, u8> = std::collections::HashMap::new();
+    let check_k = |k: usize, crc_val: u32, map: &mut std::collections::HashMap<i32, u8>| {
+        if crc_val == 0 {
+            return;
+        }
+        for &(target_crc, conf) in &targets {
+            if crc_val == target_crc {
+                let delta = (k as isize - center_sample as isize) as i32;
+                let entry = map.entry(delta).or_insert(0);
+                if conf > *entry {
+                    *entry = conf;
+                }
+            }
+        }
+    };
+
+    check_k(win_start, w, &mut matches);
+    for k in win_start..win_end {
+        let x_out = sample_at(k);
+        let x_in = sample_at(k + WIN);
+        w = w.wrapping_sub(s).wrapping_add(x_in.wrapping_mul(WIN as u32));
+        s = s.wrapping_sub(x_out).wrapping_add(x_in);
+        check_k(k + 1, w, &mut matches);
+    }
+
+    let mut out: Vec<(i32, u8)> = matches.into_iter().collect();
+    out.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.abs().cmp(&b.0.abs())));
+    out
 }
 
 pub fn format_duration_sec(sec: u32) -> String {
@@ -829,10 +912,67 @@ mod platform {
         sector_count: u32,
         secure_verify: bool,
     ) -> Result<(Vec<u8>, bool), String> {
+        read_audio_sectors_opts(drive_letter, start_lba, sector_count, secure_verify, false, 0)
+    }
+
+    pub fn read_audio_sectors_opts(
+        drive_letter: &str,
+        start_lba: u32,
+        sector_count: u32,
+        secure_verify: bool,
+        force_cache_flush: bool,
+        disc_leadout_lba: u32,
+    ) -> Result<(Vec<u8>, bool), String> {
         let handle = open_drive_handle(drive_letter)?;
-        let res = read_chunk_with_handle(handle, start_lba, sector_count, secure_verify);
+        let res = read_chunk_with_handle(
+            handle,
+            start_lba,
+            sector_count,
+            secure_verify,
+            force_cache_flush,
+            disc_leadout_lba,
+        );
         unsafe { CloseHandle(handle) };
         res
+    }
+
+    fn raw_read_once(handle: HANDLE, start_lba: u32, sector_count: u32, buf: &mut [u8]) -> bool {
+        let info = RawReadInfo {
+            disk_offset: (start_lba as i64) * 2048,
+            sector_count,
+            track_mode: 2, // CDDA
+        };
+        let mut returned: u32 = 0;
+        let ok = unsafe {
+            DeviceIoControl(
+                handle,
+                IOCTL_CDROM_RAW_READ,
+                &info as *const _ as *const _,
+                std::mem::size_of::<RawReadInfo>() as u32,
+                buf.as_mut_ptr() as *mut _,
+                buf.len() as u32,
+                &mut returned,
+                std::ptr::null_mut(),
+            )
+        };
+        ok != 0
+    }
+
+    /// Defeat optical drive read-ahead cache by seeking to a distant audio sector (~2000 sectors away).
+    fn flush_drive_cache_seek(handle: HANDLE, current_lba: u32, disc_leadout_lba: u32) {
+        let target_lba = if current_lba >= 2500 {
+            current_lba - 2500
+        } else if disc_leadout_lba > current_lba + 2500 {
+            current_lba + 2500
+        } else if disc_leadout_lba > 300 {
+            disc_leadout_lba.saturating_sub(150)
+        } else {
+            0
+        };
+        if target_lba != current_lba {
+            let mut dummy = [0u8; CD_SECTOR_SIZE];
+            let _ = raw_read_once(handle, target_lba, 1, &mut dummy);
+        }
     }
 
     fn read_chunk_with_handle(
@@ -840,66 +980,40 @@ mod platform {
         start_lba: u32,
         sector_count: u32,
         secure_verify: bool,
+        force_cache_flush: bool,
+        disc_leadout_lba: u32,
     ) -> Result<(Vec<u8>, bool), String> {
-        let info = RawReadInfo {
-            disk_offset: (start_lba as i64) * 2048,
-            sector_count,
-            track_mode: 2, // CDDA
-        };
         let byte_len = (sector_count as usize) * CD_SECTOR_SIZE;
-        let mut buf1 = vec![0u8; byte_len];
-        let mut returned: u32 = 0;
+        if force_cache_flush {
+            flush_drive_cache_seek(handle, start_lba, disc_leadout_lba);
+        }
 
-        let ok = unsafe {
-            DeviceIoControl(
-                handle,
-                IOCTL_CDROM_RAW_READ,
-                &info as *const _ as *const _,
-                std::mem::size_of::<RawReadInfo>() as u32,
-                buf1.as_mut_ptr() as *mut _,
-                byte_len as u32,
-                &mut returned,
-                std::ptr::null_mut(),
-            )
-        };
-        if ok == 0 {
+        let mut buf1 = vec![0u8; byte_len];
+        if !raw_read_once(handle, start_lba, sector_count, &mut buf1) {
             return Err(format!("セクタ {} のCDDA読み取りに失敗しました", start_lba));
         }
 
         let mut retried = false;
         if secure_verify {
-            // Burst pass + quick verification retry only if needed; here verify 2nd read on mismatch
             let mut buf2 = vec![0u8; byte_len];
-            let ok2 = unsafe {
-                DeviceIoControl(
-                    handle,
-                    IOCTL_CDROM_RAW_READ,
-                    &info as *const _ as *const _,
-                    std::mem::size_of::<RawReadInfo>() as u32,
-                    buf2.as_mut_ptr() as *mut _,
-                    byte_len as u32,
-                    &mut returned,
-                    std::ptr::null_mut(),
-                )
-            };
-            if ok2 != 0 && buf1 != buf2 {
+            if force_cache_flush {
+                flush_drive_cache_seek(handle, start_lba, disc_leadout_lba);
+            }
+            let ok2 = raw_read_once(handle, start_lba, sector_count, &mut buf2);
+            if ok2 && buf1 != buf2 {
                 retried = true;
-                // 3rd tie-break read
-                let mut buf3 = vec![0u8; byte_len];
-                let ok3 = unsafe {
-                    DeviceIoControl(
-                        handle,
-                        IOCTL_CDROM_RAW_READ,
-                        &info as *const _ as *const _,
-                        std::mem::size_of::<RawReadInfo>() as u32,
-                        buf3.as_mut_ptr() as *mut _,
-                        byte_len as u32,
-                        &mut returned,
-                        std::ptr::null_mut(),
-                    )
-                };
-                if ok3 != 0 && buf2 == buf3 {
-                    buf1 = buf2;
+                // Cache-busted consensus retry (up to 4 extra reads to find matching pair)
+                let mut seen: Vec<Vec<u8>> = vec![buf1.clone(), buf2];
+                for _ in 0..4 {
+                    flush_drive_cache_seek(handle, start_lba, disc_leadout_lba);
+                    let mut candidate = vec![0u8; byte_len];
+                    if raw_read_once(handle, start_lba, sector_count, &mut candidate) {
+                        if seen.iter().any(|prev| prev == &candidate) {
+                            buf1 = candidate;
+                            break;
+                        }
+                        seen.push(candidate);
+                    }
                 }
             }
         }
@@ -952,12 +1066,73 @@ mod platform {
         Ok((vec![0u8; (sector_count as usize) * CD_SECTOR_SIZE], false))
     }
 
+    pub fn read_audio_sectors_opts(
+        _drive_letter: &str,
+        _start_lba: u32,
+        sector_count: u32,
+        _secure_verify: bool,
+        _force_cache_flush: bool,
+        _disc_leadout_lba: u32,
+    ) -> Result<(Vec<u8>, bool), String> {
+        Ok((vec![0u8; (sector_count as usize) * CD_SECTOR_SIZE], false))
+    }
+
     pub fn eject_drive(_drive_letter: &str) -> Result<(), String> {
         Ok(())
     }
 }
 
-pub use platform::{eject_drive, list_drives, read_audio_sectors, read_toc};
+pub use platform::{
+    eject_drive, list_drives, read_audio_sectors, read_audio_sectors_opts, read_toc,
+};
+
+/// Read `sector_count` sectors starting at signed `start_lba`.
+/// Sectors strictly within `[0 .. disc_leadout_lba)` are read directly from the optical drive
+/// (including real adjacent audio across internal track boundaries!).
+/// Out-of-disc overhang sectors (Lead-In `< 0` or past Audio Lead-Out `>= disc_leadout_lba`)
+/// are safely zero-filled so drives without overread never fail on Track 1 / Last Track.
+pub fn read_audio_sectors_padded(
+    drive_letter: &str,
+    start_lba: i64,
+    sector_count: u32,
+    disc_leadout_lba: u32,
+    secure_verify: bool,
+    force_cache_flush: bool,
+) -> Result<(Vec<u8>, bool), String> {
+    let total_bytes = (sector_count as usize) * CD_SECTOR_SIZE;
+    let mut out = vec![0u8; total_bytes];
+    if sector_count == 0 {
+        return Ok((out, false));
+    }
+
+    let req_end = start_lba + (sector_count as i64);
+    let max_lba = if disc_leadout_lba > 0 {
+        disc_leadout_lba as i64
+    } else {
+        i64::MAX
+    };
+
+    let valid_start = start_lba.max(0);
+    let valid_end = req_end.min(max_lba);
+    if valid_start >= valid_end {
+        return Ok((out, false));
+    }
+
+    let valid_count = (valid_end - valid_start) as u32;
+    let (chunk, retried) = read_audio_sectors_opts(
+        drive_letter,
+        valid_start as u32,
+        valid_count,
+        secure_verify,
+        force_cache_flush,
+        disc_leadout_lba,
+    )?;
+
+    let dest_offset = ((valid_start - start_lba) as usize) * CD_SECTOR_SIZE;
+    let copy_len = chunk.len().min(out.len().saturating_sub(dest_offset));
+    out[dest_offset..dest_offset + copy_len].copy_from_slice(&chunk[..copy_len]);
+    Ok((out, retried))
+}
 
 pub fn check_drive_media_state(drive_letter: &str) -> crate::models::DriveMediaState {
     match read_toc(drive_letter) {
@@ -972,4 +1147,136 @@ pub fn check_drive_media_state(drive_letter: &str) -> crate::models::DriveMediaS
             cddb_disc_id: String::new(),
         },
     }
+}
+
+/// Automatically calibrate the optical drive's exact AccurateRip Read Offset (in samples)
+/// using the currently inserted commercial Audio CD and AccurateRip's frame-450 offset CRC.
+pub async fn calibrate_drive_offset(
+    drive_letter: String,
+) -> Result<crate::models::OffsetCalibrationResult, String> {
+    let dl = drive_letter.clone();
+    let toc = tokio::task::spawn_blocking(move || read_toc(&dl))
+        .await
+        .map_err(|e| format!("TOC読取タスク失敗: {}", e))??;
+
+    if toc.tracks.is_empty() {
+        return Err("音楽CDが挿入されていません。メジャーな市販音楽CDを挿入してから実行してください。".to_string());
+    }
+
+    let ar_db = crate::metadata::fetch_accuraterip_checksums(
+        toc.tracks.len() as u8,
+        toc.ar_id1,
+        toc.ar_id2,
+        &toc.cddb_disc_id,
+    )
+    .await;
+
+    let has_any = ar_db.iter().any(|entries| !entries.is_empty());
+    if !has_any {
+        return Err(
+            "このCDは AccurateRip データベースに未登録のため自動検出できません。別のメジャーな市販音楽CDを挿入して再度お試しください。"
+                .to_string(),
+        );
+    }
+
+    let dl2 = drive_letter.clone();
+    let toc_clone = toc.clone();
+    tokio::task::spawn_blocking(move || {
+        use std::collections::HashMap;
+        // Read 11 sectors around frame 450 (-5 .. +5 sectors = ±2940 samples) for up to 8 eligible tracks
+        const PAD_SECTORS: i64 = 5;
+        const READ_SECTORS: u32 = 11;
+        const CENTER_SAMPLE: usize = (PAD_SECTORS as usize) * 588;
+        const MAX_SEARCH: usize = 2400;
+
+        let mut votes: HashMap<i32, (usize, u32)> = HashMap::new(); // offset -> (matched_tracks, sum_conf)
+        let mut checked_tracks = 0usize;
+
+        for (idx, tr) in toc_clone.tracks.iter().enumerate() {
+            if checked_tracks >= 8 {
+                break;
+            }
+            if tr.length_sectors < 462 {
+                continue;
+            }
+            let Some(entries) = ar_db.get(idx) else {
+                continue;
+            };
+            let targets: Vec<(u32, u8)> = entries
+                .iter()
+                .filter(|e| e.offset_crc != 0)
+                .map(|e| (e.offset_crc, e.confidence))
+                .collect();
+            if targets.is_empty() {
+                continue;
+            }
+
+            let center_lba = (tr.start_lba as i64) + 450;
+            let Ok((buf, _)) = read_audio_sectors_padded(
+                &dl2,
+                center_lba - PAD_SECTORS,
+                READ_SECTORS,
+                toc_clone.leadout_lba,
+                false,
+                false,
+            ) else {
+                continue;
+            };
+
+            checked_tracks += 1;
+            let matches = find_frame450_offset_matches(&buf, CENTER_SAMPLE, MAX_SEARCH, &targets);
+            for (delta, conf) in matches {
+                let entry = votes.entry(delta).or_insert((0, 0));
+                entry.0 += 1;
+                entry.1 = entry.1.saturating_add(conf as u32);
+            }
+        }
+
+        if checked_tracks == 0 {
+            return Err(
+                "オフセット検出に十分な長さのトラックが見つかりませんでした（別の市販音楽CDでお試しください）。"
+                    .to_string(),
+            );
+        }
+
+        let best = votes
+            .into_iter()
+            .max_by(|a, b| {
+                a.1 .0
+                    .cmp(&b.1 .0)
+                    .then_with(|| a.1 .1.cmp(&b.1 .1))
+                    .then_with(|| b.0.abs().cmp(&a.0.abs()))
+            });
+
+        let Some((detected_offset, (matched_tracks, total_conf))) = best else {
+            return Err(
+                "オフセットを特定できませんでした（別マスタリング盤・盤面キズ等の可能性があります。別のメジャーな市販音楽CDでお試しください）。"
+                    .to_string(),
+            );
+        };
+
+        if checked_tracks >= 2 && matched_tracks < 2 {
+            return Err(format!(
+                "複数トラックで一致するオフセットを確定できませんでした（候補: {:+} samples / 1曲のみ一致）。別のメジャーな市販音楽CDでお試しください。",
+                detected_offset
+            ));
+        }
+
+        let message = format!(
+            "Read Offset {:+} samples を検出しました（{}/{} トラック一致 · 信頼度 {}）",
+            detected_offset, matched_tracks, checked_tracks, total_conf
+        );
+
+        Ok(crate::models::OffsetCalibrationResult {
+            drive_label: toc_clone.drive_label,
+            detected_offset,
+            current_offset: toc_clone.read_offset,
+            matched_tracks,
+            checked_tracks,
+            confidence: total_conf,
+            message,
+        })
+    })
+    .await
+    .map_err(|e| format!("オフセット自動検出タスク失敗: {}", e))?
 }

@@ -17,10 +17,12 @@ import type {
   LyricsFetchRequest,
   LyricsFetchResult,
   MetadataCandidate,
+  OffsetCalibrationResult,
   OrganizeFilesRequest,
   OrganizeFilesResponse,
   ResizedImageResult,
   RipCompleteResult,
+  RipHistoryEntry,
   RipProgressEvent,
   SortReadingRequest,
   SortReadingResult,
@@ -213,7 +215,7 @@ export function audioFileToSrc(filePath: string): string {
 }
 
 export async function getAppVersion(): Promise<string> {
-  if (!isTauri()) return '0.7.1';
+  if (!isTauri()) return '0.7.2';
   return invoke<string>('get_app_version');
 }
 
@@ -230,8 +232,8 @@ export async function saveUpdaterToken(token: string | null): Promise<UpdaterCon
 export async function checkForUpdates(): Promise<UpdateCheckResult> {
   if (!isTauri()) {
     return {
-      currentVersion: '0.7.1',
-      latestVersion: '0.7.1',
+      currentVersion: '0.7.2',
+      latestVersion: '0.7.2',
       hasUpdate: false,
       authRequired: false,
       releaseUrl: 'https://github.com/masazero/discsheet/releases',
@@ -241,7 +243,7 @@ export async function checkForUpdates(): Promise<UpdateCheckResult> {
       assetApiUrl: null,
       downloadUrl: null,
       assetSize: 0,
-      message: '最新バージョン (v0.7.1) を使用中です',
+      message: '最新バージョン (v0.7.2) を使用中です',
     };
   }
   return invoke<UpdateCheckResult>('check_for_updates');
@@ -360,4 +362,27 @@ export async function saveAppSettings(settingsData: Record<string, unknown>): Pr
       // ignore
     }
   }
+}
+
+export async function loadRipHistory(): Promise<RipHistoryEntry[]> {
+  if (!isTauri()) return [];
+  try {
+    return await invoke<RipHistoryEntry[]>('load_rip_history');
+  } catch {
+    return [];
+  }
+}
+
+export async function deleteRipHistoryEntry(id: string): Promise<RipHistoryEntry[]> {
+  if (!isTauri()) return [];
+  return invoke<RipHistoryEntry[]>('delete_rip_history_entry', { id });
+}
+
+export async function clearRipHistory(): Promise<void> {
+  if (!isTauri()) return;
+  await invoke('clear_rip_history');
+}
+
+export async function calibrateDriveOffset(driveLetter: string): Promise<OffsetCalibrationResult> {
+  return invoke<OffsetCalibrationResult>('calibrate_drive_offset', { driveLetter });
 }

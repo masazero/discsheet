@@ -15,8 +15,9 @@ use lyrics::{LyricsFetchRequest, LyricsFetchResult};
 use models::{
     AudioVerifyResult, AutoCoverResult, CdPreviewResult, CdTocInfo, CoverCandidate, DriveInfo,
     DriveMediaState, EncoderPreset, ExistingFileCheckRequest, ExistingFileCheckResult,
-    MetadataCandidate, ResizedImageResult, RipCompleteResult, RipRequest, SteSaveItem,
-    SteSaveResult, SteTrack, UpdateCheckResult, UpdateInstallRequest, UpdaterConfigStatus,
+    MetadataCandidate, OffsetCalibrationResult, ResizedImageResult, RipCompleteResult,
+    RipHistoryEntry, RipRequest, SteSaveItem, SteSaveResult, SteTrack, UpdateCheckResult,
+    UpdateInstallRequest, UpdaterConfigStatus,
 };
 use organizer::{OrganizeFilesRequest, OrganizeFilesResponse};
 use reading::{SortReadingRequest, SortReadingResult};
@@ -37,6 +38,26 @@ fn load_app_settings() -> Option<Value> {
 #[tauri::command]
 fn save_app_settings(settings_data: Value) -> Result<(), String> {
     settings::save_settings(settings_data)
+}
+
+#[tauri::command]
+fn load_rip_history() -> Vec<RipHistoryEntry> {
+    settings::load_rip_history()
+}
+
+#[tauri::command]
+fn delete_rip_history_entry(id: String) -> Result<Vec<RipHistoryEntry>, String> {
+    settings::delete_rip_history_entry(&id)
+}
+
+#[tauri::command]
+fn clear_rip_history() -> Result<(), String> {
+    settings::clear_rip_history()
+}
+
+#[tauri::command]
+async fn calibrate_drive_offset(drive_letter: String) -> Result<OffsetCalibrationResult, String> {
+    cdrom::calibrate_drive_offset(drive_letter).await
 }
 
 #[tauri::command]
@@ -308,6 +329,10 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             load_app_settings,
             save_app_settings,
+            load_rip_history,
+            delete_rip_history_entry,
+            clear_rip_history,
+            calibrate_drive_offset,
             generate_sort_readings,
             fetch_lyrics_batch,
             scan_dropped_paths,
