@@ -5,65 +5,133 @@
 <h1 align="center">DiscSheet</h1>
 
 <p align="center">
-  モダンな Windows 10/11 (x64) 向け <strong>FLAC 1.5.0 CDリッパー ＆ Excelライク タグエディタ（SuperTagEditor 代替）</strong>
+  <strong>設定不要でビットパーフェクト。Excel 感覚でタグ整理。</strong><br />
+  モダンな Windows 10/11 (x64) 向け <strong>FLAC 1.5.0 CDリッパー ＆ SuperTagEditor 代替タグエディタ</strong>
 </p>
 
 <p align="center">
-  <a href="https://github.com/masazero/discsheet/releases/latest"><strong>最新インストーラをダウンロード (Windows x64)</strong></a>
+  <a href="https://github.com/masazero/discsheet/releases/latest">
+    <img src="https://img.shields.io/github/v/release/masazero/discsheet?style=flat-square&label=Latest%20Release&color=2563eb" alt="Latest Release" />
+  </a>
+  <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0078D6?style=flat-square" alt="Windows x64" />
+  <img src="https://img.shields.io/badge/FLAC-1.5.0%20Bundled-16a34a?style=flat-square" alt="FLAC 1.5.0" />
+  <a href="https://github.com/masazero/discsheet/actions/workflows/build-windows.yml">
+    <img src="https://img.shields.io/badge/Build-GitHub%20Actions%20Public-111827?style=flat-square" alt="Built on GitHub Actions" />
+  </a>
+  <a href="LICENSE">
+    <img src="https://img.shields.io/github/license/masazero/discsheet?style=flat-square" alt="MIT License" />
+  </a>
 </p>
+
+<p align="center">
+  <a href="https://github.com/masazero/discsheet/releases/latest"><strong>▶ 最新インストーラをダウンロード (Windows x64)</strong></a>
+  &nbsp;·&nbsp;
+  <a href="#主な機能">主な機能</a>
+  &nbsp;·&nbsp;
+  <a href="#セキュリティと未署名インストーラについて">セキュリティについて</a>
+  &nbsp;·&nbsp;
+  <a href="#english-overview">English Overview</a>
+</p>
+
+---
+
+<!--
+  📸 スクリーンショットを追加する場合：
+  docs/screenshots/ に以下のファイル名で実機スクショを配置し、下のコメントを外してください。
+
+<p align="center">
+  <img src="docs/screenshots/cd-ripper.png" alt="DiscSheet CDリッピング画面" width="880" />
+</p>
+<p align="center">
+  <img src="docs/screenshots/ste-editor.png" alt="DiscSheet Excelライク タグ編集画面" width="435" />
+  <img src="docs/screenshots/drive-diagnostics.png" alt="光学ドライブ診断・Read Offset自動検出" width="435" />
+</p>
+-->
+
+## なぜ DiscSheet？
+
+- **EAC のような難解な初期設定は不要**：市販 CD を入れるだけで **AccurateRip v1/v2 ＋ 別プレス照合 ＋ 隣接セクタ厳密オフセット補正 ＋ FLAC 1.5.0 `--verify`** がそのまま動きます。ドライブ固有の Read Offset もボタン 1 つで自動実測・機種別保存できます。
+- **SuperTagEditor (STE) の現代版代替**：取り込み前の CD タグも、既存の FLAC / MP3 / M4A ライブラリも、**Excel 感覚のスプレッドシート**（`Ctrl+Enter` 一括適用・範囲貼付・オートフィル・Undo/Redo・ファイル名⇔タグ変換・フォルダ階層整理）で一気に片付きます。
+- **日本の CD に本気で対応**：MusicBrainz / freedb日本語 / GnuDB の並列取得＆ハイブリッド補完、iTunes JP 検索、**Windows MS-IME ＋ Wikipedia による Sort(読み) 自動生成**、**CD-Extra（マルチセッション）の Session 1 厳密読込**まで標準搭載しています。
 
 ---
 
 ## 主な機能
 
-### CDリッピングモード
-- **Win32 ネイティブ光学ドライブ読込 ＆ 詳細ハードウェア情報**: TOC取得・セキュアCDDA読取・AccurateRip ドライブ Read Offset 自動校正（手動補正対応）・SCSI MMC 詳細情報（ファームウェア・キャッシュ容量・最大速度・C2 / Accurate Stream・対応メディア）・**CD挿入自動検知**・完了時自動イジェクト
-- **独立したビットパーフェクト検証**:
-  - **AccurateRip v2 (`AR`)**: オンラインDBと1ビット単位で照合
-  - **FLAC Verify (`--verify` / `flac -t`)**: エンコード直後にデコード＆MD5整合性を独立検証
-- **マルチディスク連続取り込み支援**: 2枚組・複数枚組 CD のアルバム情報・ジャケットを次 Disc へ自動引継ぎ、`Disc 1 / Disc 2` サブフォルダ分けまたは `1-01` 連番出力に対応
-- **マルチCDDB並列照合**: **MusicBrainz + Cover Art Archive** / **freedb日本語** / **GnuDB** 並列取得 ＋ **規格品番 / iTunes JP 手動検索**
-- **リアルタイム CD 直接試聴**: ローカル WAV ストリーミングにより待ち時間ほぼゼロ・フル尺・シーク対応・前/次曲＆連続再生対応（取り込み済み曲はローカル FLAC を即再生）
-- **既取得スキップ・途中再開・1曲単位の再リッピング**: 出力先ファイルを自動検出し、未完了トラックのみ再開可能
-- **公式 FLAC 1.5.0 同梱**: `-8 --verify -j 8` マルチスレッド圧縮、**CUEシート (.cue)**・**検証ログ (.log)**・**folder.jpg** 自動出力、任意で **ReplayGain タグ付与**（デフォルト無効・PCM無改変）
+### 1. 高精度 CD リッピング（設定いらずのビットパーフェクト設計）
+- **AccurateRip v1 / v2 ＆ 別プレス（Pressing Offset）自動照合**
+  - トラック前後の隣接セクタまで直接読み込む厳密な Read Offset 補正に対応（曲間が短い曲やノンストップ盤でも偽エラーを防止）。
+  - プレス工場違いで数サンプル位置がズレた別プレス盤も `dBAR` の 450 セクタ窓 CRC から自動検証。
+  - 読み取りエラーや AR 不一致時は、遠方セクタシークによるドライブキャッシュ回避（Cache Defeat）リトライを自動実行。
+- **ドライブ Read Offset 自動キャリブレーション ＆ 詳細診断**
+  - 市販音楽 CD を 1 枚入れて「Read Offset 自動検出」を押すだけで、光学ドライブ固有の正確なオフセットを 1〜2 秒で実測し機種名ごとに自動保存。
+  - SCSI MMC 問い合わせにより、ファームウェア・キャッシュ容量・最大読込速度・C2 / Accurate Stream・CD-Text・マルチセッション対応可否を一覧診断。
+- **CD-Extra / マルチセッション厳密 Session 1 読込（Blue Book 準拠）**
+  - `IOCTL_CDROM_READ_TOC_EX`（Full TOC）で Session 1 の正確な Lead-Out を取得し、データトラックを安全に除外（未対応ドライブでも Blue Book 11,400 セクタ規約で自動保護）。
+- **独立した二重検証（AR × FLAC Verify）**
+  - **AccurateRip (`AR`)**：CD 読込データのオンライン 1 ビット照合
+  - **FLAC Verify (`--verify` / `flac -t`)**：エンコード直後のデコード＆ MD5 整合性検証
+- **イジェクト後も結果が消えない ＆ 永続リッピング履歴**
+  - 完了時に自動イジェクトしても画面の AR / Verify 結果をそのまま保持（次の CD を挿入すると自動で次ディスクへ切替）。
+  - 毎回の結果（トラック別 AR / Verify / 圧縮率・詳細ログ全文・出力フォルダ）を最大 200 件自動保存し、アプリ再起動後も「履歴・ログ」からいつでも確認・STE タグ編集へ遷移可能。
+- **快適な連続取り込みワークフロー**
+  - CD 挿入自動検知、マルチディスク（2 枚組等）のアルバム情報＆ジャケット自動引継ぎ、リアルタイム CD 直接試聴（シーク・連続再生対応）、既取得スキップ・途中再開・1 曲単位の再リッピング。
+  - 公式 **FLAC 1.5.0** 同梱（`-8 --verify -j 8`）、CUE シート (`.cue`)・検証ログ (`.log`)・`folder.jpg` 自動出力、任意でメタデータのみの **ReplayGain タグ付与**（デフォルト無効・PCM 無改変）。
 
-### フォルダタグ編集モード（SuperTagEditor 代替）
-- **ドラッグ＆ドロップ ＆ エクスプローラ右クリック連携**: ウィンドウへフォルダ／音声ファイルを直接ドロップするか、設定から登録できる右クリックメニュー「DiscSheet でタグ編集」から即座に編集開始
-- **幅広いフォーマット対応**: `.flac` / `.mp3` / `.m4a` (ALAC・AAC) / `.opus` / `.ogg` / `.wav` / `.aiff` / `.wv` / `.ape` / `.mpc` の再帰スキャンと詳細音声スペック表示（Stereo / Joint Stereo / Mono・サンプルレート・ビット深度・ビットレート・VBR/CBR・ファイルサイズ）
-- **Excel ライクなスプレッドシート編集 ＆ 表記ゆれクリーニング**:
-  - 矢印移動・範囲選択・オートフィル・Undo/Redo・一括置換・連番・**文字整形メニュー**（おまかせ一括・全角→半角・`feat.`統一・波ダッシュ整理・Instrumental括弧統一・英語Title Case）
-  - `Ctrl+Enter`（選択範囲へ一括適用）・`Ctrl+V`（単一値の選択範囲全セル貼付）・`Ctrl+D` / `Ctrl+R`・`Ctrl+A`・`F2`・`Delete`
-- **実ファイル同期の視覚化**: 未保存変更のセル単位ハイライト・変更前後ツールチップ・行単位破棄・`Ctrl+S` 一括書き込み・既存 FLAC の一括 MD5 破損検査
-- **タグバージョン管理＆互換性マトリクス**:
-  - `Vorbis Comment` / `ID3v2.3`（標準・推奨） / `ID3v2.4` / `ID3v1` / `MP4 Atom` / `APEv2` / `RIFF INFO` を常時表示
-  - 表示列カスタマイズ画面・列ヘッダーに **`◎ 標準` / `△ 拡張(TXXX等)` / `✕ 非対応`** と具体的な格納フレーム名を表示（表示列・全設定を自動保存）
-- **日本語 Sort(読み) 自動生成 ＆ 歌詞一括取得**: Windows 標準 MS-IME (`IFELanguage`) + Wikipedia 日本語版による高精度なひらがな／カタカナ読み生成、および **LRCLIB** 連携による歌詞（通常／同期 `.lrc`）一括取得
-- **ファイル名 ⇔ タグ相互変換 ＆ タグ→フォルダ階層一括整理**: プレビュー確認付きでタグ情報からフォルダ階層へ安全に一括移動（関連ファイル移動・空フォルダ削除対応）
+### 2. マルチ CDDB フルタグ取得 ＆ ハイブリッド補完
+- **MusicBrainz / freedb日本語 / GnuDB** を並列照合し、**ジャンル・レーベル・規格品番・Disc 番号・作曲・作詞・編曲・コメント**まで自動取得。
+- 複数 DB が同時ヒットした場合は欠損項目を相互に自動補完（例：MusicBrainz に無いジャンルを freedb日本語 から自動補完）。
+- TOC 未登録の CD も **規格品番 / iTunes JP 検索**からワンクリック反映。
+- **ジャケット画像取得**：Cover Art Archive / iTunes JP・US からの 4 段階自動取得に加え、アプリ内 **Web 画像検索一覧**・DB 候補・URL・ドラッグ＆ドロップ・`Ctrl+V` 貼付・自動リサイズに対応。
 
-### ジャケット検索＆最適化
-- 4段階の自動取得（Cover Art Archive / iTunes JP・US）に加え、アプリ内 **Web画像検索一覧選択**・音楽DB検索・画像URL取込・ドラッグ＆ドロップ・`Ctrl+V` 貼付に対応
-- 最大 `1000×1000`（設定変更可）JPEG 92% へ自動リサイズ
+### 3. Excel ライク タグエディタ（SuperTagEditor 代替）
+- **ID3v2.3 標準タグ列を最初からすべて表示**：CD 取り込み・タグエディタの両方で主要タグを一覧編集でき、表示列のカスタマイズも自動保存。
+- **幅広い対応フォーマット**：`.flac` / `.mp3` / `.m4a` (ALAC・AAC) / `.opus` / `.ogg` / `.wav` / `.aiff` / `.wv` / `.ape` / `.mpc` の再帰スキャンと詳細音声スペック表示（Stereo / Joint Stereo / Mono・サンプルレート・ビット深度・VBR/CBR）。
+- **Excel ショートカット完全対応**：矢印移動・範囲選択・オートフィル・Undo/Redo・一括置換・連番・`Ctrl+Enter`（選択範囲一括適用）・`Ctrl+V`（全セル貼付）・`Ctrl+D` / `Ctrl+R`・文字整形（全角→半角・`feat.`統一・波ダッシュ・英語 Title Case）。
+- **実ファイル同期の視覚化 ＆ タグ互換性マトリクス**：未保存セルのハイライト・`Ctrl+S` 一括保存・FLAC 一括 MD5 破損検査・`Vorbis / ID3v2.3 / ID3v2.4 / MP4 / APEv2` ごとの **`◎標準 / △拡張 / ✕非対応`** 表示。
+- **日本語 Sort(読み) 自動生成 ＆ 歌詞一括取得**：MS-IME (`IFELanguage`) ＋ Wikipedia によるひらがな／カタカナ読み生成、LRCLIB による通常／同期歌詞 (`.lrc`) 取得。
+- **ファイル名 ⇔ タグ変換・フォルダ階層一括整理・右クリックメニュー連携**：エクスプローラの右クリック「DiscSheet でタグ編集」やドラッグ＆ドロップから即起動。
 
-### 外部エンコーダプラグイン ＆ 自動アップデート
-- `%APPDATA%\DiscSheet\encoders\` に `lame.exe` / `qaac64.exe` / `opusenc.exe` / `ffmpeg.exe` 等を配置するだけで出力形式を拡張可能
-- **GitHub Releases 連携の自動アップデート**: 起動時に最新バージョンを自動確認し、アプリ内からリリースノート確認・ダウンロード・インストーラ起動までワンクリックで更新可能
+### 4. 外部エンコーダプラグイン ＆ 自動アップデート
+- `%APPDATA%\DiscSheet\encoders\` に `lame.exe` / `qaac64.exe` / `opusenc.exe` / `ffmpeg.exe` 等を置くだけで出力形式を自由に拡張可能。
+- GitHub Releases 連携のアプリ内自動アップデートに対応。
 
 ---
 
 ## インストール（Windows 10 / 11 x64）
 
-[Releases ページ](https://github.com/masazero/discsheet/releases/latest) から `DiscSheet_x.x.x_x64-setup.exe`（推奨）または `.msi` をダウンロードして実行してください。
+1. [Releases ページ](https://github.com/masazero/discsheet/releases/latest) から **`DiscSheet_x.x.x_x64-setup.exe`**（おすすめ / NSIS）または **`.msi`** をダウンロードして実行します。
+2. インストール完了後はアプリ右上の更新ボタンからワンクリックで最新版へアップデートできます。
 
-> **Windows SmartScreen の警告について**
-> 個人開発・未署名インストーラのため、初回起動時に「Windows によって PC が保護されました」と表示される場合があります。**「詳細情報」→「実行」** をクリックして続行してください。
+## セキュリティと未署名インストーラについて
 
-## 開発・ビルド方法
+- **公開ソースコード ＆ GitHub Actions クラウド自動ビルド**：配布しているインストーラはすべて本リポジトリの公開ソースコードから [GitHub Actions (`build-windows.yml`)](.github/workflows/build-windows.yml) 上で自動ビルド・アップロードされており、ローカル環境での改変は入っていません。各リリースの SHA-256 ハッシュも GitHub Releases 上で確認できます。
+- **Windows SmartScreen の表示について**：現在は個人開発の無料 OSS であり商用 EV コード署名証明書を付けていないため、初回実行時に「Windows によって PC が保護されました」と表示される場合があります。内容をご確認のうえ **「詳細情報」→「実行」** で続行してください（気になる方は下の「自分でビルドする」手順からご自身の PC でソースコードから直接ビルドすることもできます）。
+
+## 開発・自分でビルドする
+
+必要環境：Node.js 22+、Rust (stable)、Windows 10/11（MSVC Build Tools + WebView2）
 
 ```powershell
+git clone https://github.com/masazero/discsheet.git
+cd discsheet
 npm install
 npm run tauri build
 ```
 
+---
+
+## English Overview
+
+**DiscSheet** is a modern, zero-config **Windows 10/11 (x64) FLAC 1.5.0 CD Ripper & Excel-like Batch Tag Editor** built with **Tauri v2 + Rust + React**.
+
+- **Zero-Config Bit-Perfect CD Ripping**: Native Win32 CD-DA extraction (`IOCTL_CDROM_RAW_READ`), **AccurateRip v1/v2 + cross-pressing offset verification**, strict adjacent-sector Read Offset extraction, **1-click Drive Read Offset Auto-Calibration** (via AccurateRip frame-450 offset CRC), cache-defeat secure retries, independent **FLAC 1.5.0 `--verify`**, Blue Book **CD-Extra / multisession Session 1** strict reading (`IOCTL_CDROM_READ_TOC_EX`), and persistent rip history that survives auto-eject.
+- **Full Multi-DB Metadata & Artwork**: Parallel lookup across **MusicBrainz** (with genres, labels, composer/lyricist/arranger work & recording relations), **freedb JP**, **GnuDB**, and **iTunes**, with automatic cross-DB hybrid enrichment and built-in Cover Art Archive / iTunes / Web image picker.
+- **Excel-like Tag Workbench**: Recursive batch editing for FLAC, MP3, M4A (ALAC/AAC), Opus, Ogg, WAV, AIFF, WavPack, and APE with spreadsheet shortcuts (`Ctrl+Enter`, multi-cell paste, autofill, undo/redo), tag-version compatibility matrix (`Vorbis / ID3v2.3 / ID3v2.4 / MP4 / APEv2`), LRCLIB batch lyrics, filename ↔ tag converter, and tag-to-folder organizer.
+- **Open Source & Transparent Builds**: MIT-licensed; every Windows `.exe` / `.msi` release is built directly from this repository on GitHub Actions. Download the latest release from [GitHub Releases](https://github.com/masazero/discsheet/releases/latest).
+
+---
+
 ## ライセンス
 
-[MIT License](LICENSE) — 同梱の公式 `flac.exe` / `libFLAC.dll` は Xiph.Org Foundation の BSD / GPL ライセンスに従います。
+[MIT License](LICENSE) — 同梱の公式 `flac.exe` / `metaflac.exe` / `libFLAC.dll` は Xiph.Org Foundation のライセンスに従います。
