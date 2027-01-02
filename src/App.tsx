@@ -22,6 +22,7 @@ import {
   getExplorerMenuStatus,
   getStartupOpenPaths,
   getUpdaterConfig,
+  inspectOpticalDisc,
   listEncoders,
   listOpticalDrives,
   loadAppSettings,
@@ -53,6 +54,7 @@ import type {
   CdTocInfo,
   CdTrackRow,
   CoverCandidate,
+  DiscInspectionResult,
   DriveInfo,
   EncoderPreset,
   LyricsQueryItem,
@@ -459,6 +461,18 @@ export default function App() {
   // Modals & Drawers
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [driveModalOpen, setDriveModalOpen] = useState(false);
+  const [discInspectorOpen, setDiscInspectorOpen] = useState(false);
+  const [discInspectLoading, setDiscInspectLoading] = useState(false);
+  const [discInspectError, setDiscInspectError] = useState('');
+  const [discInspectData, setDiscInspectData] = useState<DiscInspectionResult | null>(null);
+  const [nonAudioMedia, setNonAudioMedia] = useState<{
+    profile: string;
+    category: string;
+    label: string;
+    volumeLabel: string;
+    explanation?: string;
+  } | null>(null);
+  const lastNonAudioMediaKeyRef = useRef('');
   const [logModalOpen, setLogModalOpen] = useState(false);
   const [searchModalOpen, setSearchModalOpen] = useState(false);
   const [manualQuery, setManualQuery] = useState('');
@@ -485,7 +499,7 @@ export default function App() {
   const [organizing, setOrganizing] = useState(false);
 
   // Software Version & Auto-Updater state
-  const [appVersion, setAppVersion] = useState<string>('0.7.3');
+  const [appVersion, setAppVersion] = useState<string>('0.7.4');
   const [updaterConfig, setUpdaterConfig] = useState<UpdaterConfigStatus>({
     hasToken: false,
     repo: 'masazero/discsheet',
@@ -869,12 +883,38 @@ export default function App() {
     [optCoverMaxDim, optSortScript, optSortUseWiki]
   );
 
+  // Open Disc Inspector modal & run read-only SCSI/TOC/FS disc inspection
+  const openDiscInspector = useCallback(
+    async (driveOverride?: string) => {
+      const target = driveOverride || selectedDrive;
+      if (!target) {
+        showToast('検査対象の光学ドライブが選択されていません', 'retry');
+        return;
+      }
+      setDiscInspectorOpen(true);
+      setDiscInspectLoading(true);
+      setDiscInspectError('');
+      try {
+        const res = await inspectOpticalDisc(target);
+        setDiscInspectData(res);
+      } catch (err) {
+        setDiscInspectData(null);
+        setDiscInspectError(String(err));
+      } finally {
+        setDiscInspectLoading(false);
+      }
+    },
+    [selectedDrive, showToast]
+  );
+
   // Scan optical drive TOC + parallel CDDB lookup
   const scanDrive = useCallback(
     async (driveLetter: string) => {
       if (!driveLetter) return;
       cdHasRipResultsRef.current = false;
       setCdEjectedWithResults(false);
+      setNonAudioMedia(null);
+      lastNonAudioMediaKeyRef.current = '';
       setCdPhase('reading_toc');
       setDbCandidates([]);
       setCdCoverUrl(null);
@@ -943,6 +983,29 @@ export default function App() {
         setCdBaseline([]);
         setDbCandidates([]);
         const msg = String(err);
+        // Probe whether a non-audio disc (DVD / Blu-ray / Data CD / Blank / Game disc) is inserted
+        try {
+          const info = await inspectOpticalDisc(driveLetter);
+          if (info.mediaPresent && !info.isAudioRippable) {
+            setDiscInspectData(info);
+            const vol = info.volumeLabel || '';
+            setNonAudioMedia({
+              profile: info.mediaProfile,
+              category: info.discCategory,
+              label: info.discTitle,
+              volumeLabel: vol,
+              explanation: info.discExplanation,
+            });
+            lastNonAudioMediaKeyRef.current = `${info.mediaProfile}|${info.discCategory}|${vol}`;
+            setCdPhase('no_disc');
+            setCdCoverMeta(info.discTitle);
+            setStatusMsg(msg);
+            return;
+          }
+        } catch {
+          // fall back to standard message below
+        }
+        setNonAudioMedia(null);
         setCdPhase(msg.includes('未挿入') || msg.includes('挿入されていない') ? 'no_disc' : 'error');
         setCdCoverMeta('CD未挿入');
         setStatusMsg(msg);
@@ -1148,23 +1211,47 @@ export default function App() {
         const prevId = lastKnownDiscIdRef.current;
         if (st.hasAudioCd && st.cddbDiscId && st.cddbDiscId !== prevId) {
           lastKnownDiscIdRef.current = st.cddbDiscId;
+          lastNonAudioMediaKeyRef.current = '';
+          setNonAudioMedia(null);
           showToast(`音楽CD（${st.trackCount}曲）の挿入を自動検知しました`, 'accurate');
           listOpticalDrives().then(setDrives).catch(() => {});
           await scanDrive(selectedDrive);
-        } else if (!st.hasAudioCd && prevId) {
-          lastKnownDiscIdRef.current = '';
-          if (cdHasRipResultsRef.current) {
-            // Keep completed rip results visible on screen after eject until the next CD is inserted!
-            setCdEjectedWithResults(true);
-            setStatusMsg('取込完了済みの結果を保持中（CD排出済）— 次のCDを挿入すると自動で切り替わります');
-          } else {
-            setToc(null);
-            setCdTracks([]);
-            setCdBaseline([]);
-            setDbCandidates([]);
-            setCdPhase('no_disc');
-            setCdCoverMeta('CD未挿入');
-            setStatusMsg('CDが排出されました（次のCDを挿入すると自動で読み込みます）');
+        } else if (!st.hasAudioCd) {
+          if (prevId) {
+            lastKnownDiscIdRef.current = '';
+            if (cdHasRipResultsRef.current) {
+              // Keep completed rip results visible on screen after eject until the next CD is inserted!
+              setCdEjectedWithResults(true);
+              setStatusMsg('取込完了済みの結果を保持中（CD排出済）— 次のCDを挿入すると自動で切り替わります');
+            } else {
+              setToc(null);
+              setCdTracks([]);
+              setCdBaseline([]);
+              setDbCandidates([]);
+              setCdPhase('no_disc');
+              setCdCoverMeta('CD未挿入');
+              setStatusMsg('CDが排出されました（次のCDを挿入すると自動で読み込みます）');
+            }
+          }
+          if (st.mediaPresent) {
+            const key = st.mediaKey || `${st.mediaProfile || ''}|${st.discCategory || ''}|${st.volumeLabel || ''}`;
+            if (key && key !== lastNonAudioMediaKeyRef.current) {
+              lastNonAudioMediaKeyRef.current = key;
+              const vol = st.volumeLabel ? `『${st.volumeLabel}』` : '';
+              const label = st.discLabel || '非音楽メディア';
+              setNonAudioMedia({
+                profile: st.mediaProfile || '',
+                category: st.discCategory || 'unknown',
+                label,
+                volumeLabel: st.volumeLabel || '',
+              });
+              listOpticalDrives().then(setDrives).catch(() => {});
+              showToast(`${label}${vol}を検出しました（音楽CDではないため対象外）`, 'retry');
+            }
+          } else if (lastNonAudioMediaKeyRef.current) {
+            lastNonAudioMediaKeyRef.current = '';
+            setNonAudioMedia(null);
+            listOpticalDrives().then(setDrives).catch(() => {});
           }
         }
       } catch {
@@ -2833,7 +2920,12 @@ export default function App() {
                 ) : (
                   drives.map((d) => (
                     <option key={d.letter} value={d.letter}>
-                      {d.letter}\ {d.label}{d.firmware ? ` [FW ${d.firmware}]` : ''} {d.hasAudioCd ? `(${d.trackCount}曲)` : '(空)'}
+                      {d.letter}\ {d.label}{d.firmware ? ` [FW ${d.firmware}]` : ''}{' '}
+                      {d.hasAudioCd
+                        ? `(${d.trackCount}曲)`
+                        : d.currentMedia && d.currentMedia !== 'メディア未挿入'
+                        ? `(${d.currentMedia})`
+                        : '(空)'}
                     </option>
                   ))
                 )}
@@ -2845,6 +2937,14 @@ export default function App() {
               >
                 {cdLoading && <span className="ds-spinner" />}
                 <span>{cdLoading ? '取得中...' : '再読込'}</span>
+              </button>
+              <button
+                className="ds-btn text-xs hidden md:inline-flex"
+                disabled={!selectedDrive}
+                onClick={() => openDiscInspector()}
+                title="挿入中ディスクの素性（CD/DVD/BD判別・セッション/データトラック構造・Pre-emphasis・CD-TEXT・MCN/UPC・CD-R製造元ATIP・ボリューム内容）を検査します"
+              >
+                <span>ディスク素性</span>
               </button>
               <button
                 className="ds-btn text-xs hidden md:inline-flex"
@@ -2971,6 +3071,19 @@ export default function App() {
                 <span className="w-1.5 h-1.5 rounded-full" style={{ background: 'var(--fault)' }} />
                 <span>読込エラー</span>
               </span>
+            ) : nonAudioMedia ? (
+              <button
+                className="inline-flex items-center gap-1.5 text-[11.5px] ds-mono cursor-pointer hover:underline"
+                style={{ color: 'var(--retry)' }}
+                onClick={() => openDiscInspector()}
+                title="クリックしてディスク素性インスペクタを開く"
+              >
+                <span className="w-1.5 h-1.5 rounded-full" style={{ background: 'var(--retry)' }} />
+                <span>
+                  {nonAudioMedia.label}
+                  {nonAudioMedia.volumeLabel ? `『${nonAudioMedia.volumeLabel}』` : ''}（非音楽CD）
+                </span>
+              </button>
             ) : (
               <span className="text-[11.5px] ds-mono" style={{ color: 'var(--ink-muted)' }}>
                 CD未挿入
@@ -2994,8 +3107,8 @@ export default function App() {
                   borderColor: 'var(--accurate)',
                   color: 'var(--accurate)',
                 }}
-                onClick={() => setDriveModalOpen(true)}
-                title={`${toc.discTypeLabel || 'CD-Extra / マルチセッション'} を自動検知しました。Session 1 の音楽トラックのみを厳密な Lead-Out 範囲で読み込み、データトラックを安全に除外します（クリックでドライブ診断を表示）`}
+                onClick={() => openDiscInspector()}
+                title={`${toc.discTypeLabel || 'CD-Extra / マルチセッション'} を自動検知しました。Session 1 の音楽トラックのみを厳密な Lead-Out 範囲で読み込み、データトラックを安全に除外します（クリックでディスク素性インスペクタを表示）`}
               >
                 <span>{toc.discTypeLabel || 'CD-Extra'}</span>
                 <span className="opacity-80">
@@ -3783,6 +3896,56 @@ export default function App() {
               <div className="flex items-center gap-2 min-w-0">
                 <span className="w-1.5 h-1.5 rounded-full shrink-0" style={{ background: 'var(--fault)' }} />
                 <span className="truncate font-medium">{statusMsg}</span>
+              </div>
+              {selectedDrive && (
+                <button
+                  className="ds-btn ds-btn-subtle text-[11px] h-6 px-2 shrink-0"
+                  onClick={() => openDiscInspector()}
+                >
+                  ディスク素性を調べる
+                </button>
+              )}
+            </div>
+          )}
+          {mode === 'cd' && nonAudioMedia && (
+            <div
+              className="shrink-0 flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 border-b text-[12px]"
+              style={{ background: 'var(--retry-soft)', borderColor: 'var(--hairline)', color: 'var(--retry)' }}
+            >
+              <div className="flex items-center gap-2 min-w-0">
+                <span className="w-2 h-2 rounded-full shrink-0" style={{ background: 'var(--retry)' }} />
+                <span className="truncate font-medium">
+                  {nonAudioMedia.label}
+                  {nonAudioMedia.volumeLabel ? `『${nonAudioMedia.volumeLabel}』` : ''}
+                  {nonAudioMedia.profile ? ` [${nonAudioMedia.profile}]` : ''}
+                  {' — '}
+                  {nonAudioMedia.explanation || '音楽CD（CD-DA）ではないため取り込み対象外です'}
+                </span>
+              </div>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  className="ds-btn ds-btn-subtle text-[11px] h-6 px-2"
+                  onClick={() => openDiscInspector()}
+                >
+                  ディスク素性を見る
+                </button>
+                {selectedDrive && (
+                  <button
+                    className="ds-btn ds-btn-subtle text-[11px] h-6 px-2"
+                    onClick={async () => {
+                      try {
+                        await ejectOpticalDrive(selectedDrive);
+                        setNonAudioMedia(null);
+                        lastNonAudioMediaKeyRef.current = '';
+                        showToast(`${selectedDrive}\\ トレイを排出しました`);
+                      } catch (e) {
+                        showToast(String(e), 'fault');
+                      }
+                    }}
+                  >
+                    イジェクト
+                  </button>
+                )}
               </div>
             </div>
           )}
@@ -5593,15 +5756,26 @@ export default function App() {
               )}
             </div>
             <div className="px-4 py-2.5 border-t flex flex-wrap items-center justify-between gap-2" style={{ borderColor: 'var(--hairline)' }}>
-              <button
-                className="ds-btn ds-btn-subtle text-xs"
-                onClick={() => {
-                  setDriveModalOpen(false);
-                  setSettingsOpen(true);
-                }}
-              >
-                Read Offset を手動設定...
-              </button>
+              <div className="flex items-center gap-2">
+                <button
+                  className="ds-btn ds-btn-subtle text-xs"
+                  onClick={() => {
+                    setDriveModalOpen(false);
+                    setSettingsOpen(true);
+                  }}
+                >
+                  Read Offset を手動設定...
+                </button>
+                <button
+                  className="ds-btn ds-btn-subtle text-xs"
+                  onClick={() => {
+                    setDriveModalOpen(false);
+                    openDiscInspector(activeDriveObj.letter);
+                  }}
+                >
+                  ディスク素性を見る...
+                </button>
+              </div>
               <div className="flex items-center gap-2">
                 <button
                   className="ds-btn ds-btn-subtle text-xs"
@@ -5633,6 +5807,418 @@ export default function App() {
                   再取得
                 </button>
                 <button className="ds-btn ds-btn-primary h-8 text-xs" onClick={() => setDriveModalOpen(false)}>
+                  閉じる
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* DISC INSPECTOR MODAL (CD / CD-Extra / Mixed Mode / Game / DVD / Blu-ray / Blank) */}
+      {discInspectorOpen && (
+        <div
+          className="fixed inset-0 z-40 flex items-center justify-center p-4"
+          style={{ background: 'rgba(0,0,0,0.56)' }}
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setDiscInspectorOpen(false);
+          }}
+        >
+          <div
+            className="w-full max-w-3xl max-h-[88vh] flex flex-col rounded-lg border overflow-hidden"
+            style={{ background: 'var(--deck)', borderColor: 'var(--hairline-strong)', boxShadow: 'var(--panel-shadow)' }}
+          >
+            <div className="h-11 shrink-0 flex items-center justify-between px-4 border-b" style={{ borderColor: 'var(--hairline)' }}>
+              <div className="flex items-center gap-2 min-w-0">
+                <span className="text-[13px] font-semibold shrink-0">ディスク素性インスペクタ</span>
+                <span className="text-[11px] ds-mono truncate" style={{ color: 'var(--ink-tertiary)' }}>
+                  {discInspectData
+                    ? `${discInspectData.driveLetter}\\ ${discInspectData.driveLabel}`
+                    : selectedDrive
+                    ? `${selectedDrive}\\`
+                    : ''}
+                </span>
+              </div>
+              <button className="ds-btn h-7 px-2 text-xs" onClick={() => setDiscInspectorOpen(false)}>
+                ✕
+              </button>
+            </div>
+
+            <div className="flex-1 overflow-y-auto p-4 space-y-3 text-xs">
+              {discInspectLoading ? (
+                <div className="py-12 flex flex-col items-center justify-center gap-2.5" style={{ color: 'var(--ink-secondary)' }}>
+                  <span className="ds-spinner" />
+                  <span className="ds-mono text-[12px]">光学ドライブの物理プロファイル・TOC・ファイルシステムを検査中...</span>
+                </div>
+              ) : discInspectError ? (
+                <div
+                  className="p-3 rounded-md border text-[12px]"
+                  style={{ background: 'var(--fault-soft)', borderColor: 'var(--fault)', color: 'var(--fault)' }}
+                >
+                  {discInspectError}
+                </div>
+              ) : discInspectData ? (
+                (() => {
+                  const d = discInspectData;
+                  const fmtBytes = (b: number) => {
+                    if (!b || b <= 0) return '-';
+                    if (b >= 1024 ** 3) return `${(b / 1024 ** 3).toFixed(2)} GB`;
+                    if (b >= 1024 ** 2) return `${(b / 1024 ** 2).toFixed(1)} MB`;
+                    return `${(b / 1024).toFixed(0)} KB`;
+                  };
+                  const badgeTone = !d.mediaPresent
+                    ? { bg: 'var(--hairline-soft)', fg: 'var(--ink-muted)', label: '未挿入' }
+                    : d.isAudioRippable
+                    ? { bg: 'var(--accurate-soft)', fg: 'var(--accurate)', label: '音楽CD · 取込可能 ✓' }
+                    : { bg: 'var(--retry-soft)', fg: 'var(--retry)', label: '非音楽メディア · 取込対象外' };
+
+                  return (
+                    <>
+                      {/* Hero Verdict Card */}
+                      <div
+                        className="p-3 rounded-md border space-y-2"
+                        style={{ background: 'var(--tray-inset)', borderColor: 'var(--hairline)' }}
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex flex-wrap items-center gap-2 min-w-0">
+                            <span
+                              className="px-2 py-0.5 rounded text-[11px] font-semibold ds-mono shrink-0"
+                              style={{ background: badgeTone.bg, color: badgeTone.fg }}
+                            >
+                              {badgeTone.label}
+                            </span>
+                            <span className="text-[14px] font-semibold truncate">{d.discTitle}</span>
+                            {d.volumeLabel && (
+                              <span
+                                className="px-1.5 py-0.5 rounded border text-[11px] ds-mono"
+                                style={{ background: 'var(--deck)', borderColor: 'var(--hairline)', color: 'var(--ink-secondary)' }}
+                              >
+                                {d.volumeLabel}
+                              </span>
+                            )}
+                          </div>
+                          <span className="text-[11px] ds-mono shrink-0" style={{ color: 'var(--ink-tertiary)' }}>
+                            {d.mediaProfile} · {d.discStatus}
+                          </span>
+                        </div>
+                        <div className="text-[12px] leading-relaxed" style={{ color: 'var(--ink-secondary)' }}>
+                          {d.discExplanation}
+                        </div>
+                        {d.detectedFeatures.length > 0 && (
+                          <div className="flex flex-wrap gap-1.5 pt-0.5">
+                            {d.detectedFeatures.map((feat, idx) => (
+                              <span
+                                key={idx}
+                                className="px-2 py-0.5 rounded border text-[10.5px] ds-mono"
+                                style={{
+                                  background: 'var(--deck)',
+                                  borderColor: feat.includes('Pre-emphasis') || feat.includes('CCCD')
+                                    ? 'var(--retry)'
+                                    : 'var(--hairline)',
+                                  color: feat.includes('Pre-emphasis') || feat.includes('CCCD')
+                                    ? 'var(--retry)'
+                                    : 'var(--ink-secondary)',
+                                }}
+                              >
+                                {feat}
+                              </span>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+
+                      {/* 2-Column Technical Specs */}
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        {/* Left: Physical Media */}
+                        <div
+                          className="p-3 rounded-md border space-y-1.5"
+                          style={{ background: 'var(--tray-inset)', borderColor: 'var(--hairline)' }}
+                        >
+                          <div className="text-[11px] font-semibold" style={{ color: 'var(--ink-tertiary)' }}>
+                            物理メディア・構造
+                          </div>
+                          <div className="space-y-1 ds-mono text-[11.5px]">
+                            <div className="flex justify-between gap-2">
+                              <span style={{ color: 'var(--ink-tertiary)' }}>MMC プロファイル</span>
+                              <span>{d.mediaProfile} ({d.mediaFamily})</span>
+                            </div>
+                            <div className="flex justify-between gap-2">
+                              <span style={{ color: 'var(--ink-tertiary)' }}>ディスク状態</span>
+                              <span>{d.discStatus}</span>
+                            </div>
+                            <div className="flex justify-between gap-2">
+                              <span style={{ color: 'var(--ink-tertiary)' }}>書換対応 (RW/RE)</span>
+                              <span>{d.erasable === null ? '-' : d.erasable ? '書換可能' : '追記/読取専用'}</span>
+                            </div>
+                            <div className="flex justify-between gap-2">
+                              <span style={{ color: 'var(--ink-tertiary)' }}>セッション / トラック</span>
+                              <span>
+                                S:{d.sessionCount} · 音声:{d.audioTrackCount} · データ:{d.dataTrackCount}
+                              </span>
+                            </div>
+                            {d.totalDurationStr && (
+                              <div className="flex justify-between gap-2">
+                                <span style={{ color: 'var(--ink-tertiary)' }}>総再生時間 (CD-DA)</span>
+                                <span>{d.totalDurationStr}</span>
+                              </div>
+                            )}
+                            <div className="flex justify-between gap-2">
+                              <span style={{ color: 'var(--ink-tertiary)' }}>容量 / 使用量</span>
+                              <span>{fmtBytes(d.totalCapacityBytes)}</span>
+                            </div>
+                            {d.atipManufacturer && (
+                              <div className="pt-1 mt-1 border-t space-y-0.5" style={{ borderColor: 'var(--hairline)' }}>
+                                <div className="flex justify-between gap-2">
+                                  <span style={{ color: 'var(--ink-tertiary)' }}>ATIP 製造元</span>
+                                  <span style={{ color: 'var(--laser)' }}>{d.atipManufacturer}</span>
+                                </div>
+                                {d.atipLeadIn && (
+                                  <div className="flex justify-between gap-2 text-[10.5px]">
+                                    <span style={{ color: 'var(--ink-tertiary)' }}>ATIP Lead-In / 色素</span>
+                                    <span className="truncate">{d.atipLeadIn}</span>
+                                  </div>
+                                )}
+                                {d.atipDiscType && (
+                                  <div className="text-[10.5px] text-right" style={{ color: 'var(--ink-secondary)' }}>
+                                    {d.atipDiscType}
+                                  </div>
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        </div>
+
+                        {/* Right: Identifiers & Data Filesystem */}
+                        <div
+                          className="p-3 rounded-md border space-y-1.5"
+                          style={{ background: 'var(--tray-inset)', borderColor: 'var(--hairline)' }}
+                        >
+                          <div className="text-[11px] font-semibold" style={{ color: 'var(--ink-tertiary)' }}>
+                            識別子・メタデータ / データ領域
+                          </div>
+                          <div className="space-y-1 ds-mono text-[11.5px]">
+                            <div className="flex justify-between gap-2">
+                              <span style={{ color: 'var(--ink-tertiary)' }}>MCN / UPC バーコード</span>
+                              <span>{d.mcnUpc || 'なし'}</span>
+                            </div>
+                            <div className="flex justify-between gap-2">
+                              <span style={{ color: 'var(--ink-tertiary)' }}>CD-TEXT</span>
+                              <span>
+                                {d.hasCdText
+                                  ? [d.cdTextTitle, d.cdTextPerformer].filter(Boolean).join(' / ') || '収録あり'
+                                  : 'なし'}
+                              </span>
+                            </div>
+                            {d.cddbDiscId && (
+                              <div className="flex justify-between gap-2">
+                                <span style={{ color: 'var(--ink-tertiary)' }}>CDDB DiscID</span>
+                                <span>{d.cddbDiscId}</span>
+                              </div>
+                            )}
+                            {d.mbDiscId && (
+                              <div className="flex justify-between gap-2">
+                                <span style={{ color: 'var(--ink-tertiary)' }}>MusicBrainz ID</span>
+                                <span className="truncate max-w-[190px]" title={d.mbDiscId}>{d.mbDiscId}</span>
+                              </div>
+                            )}
+                            {d.arId1 !== null && d.arId2 !== null && (
+                              <div className="flex justify-between gap-2">
+                                <span style={{ color: 'var(--ink-tertiary)' }}>AccurateRip ID</span>
+                                <span>
+                                  {d.arId1.toString(16).padStart(8, '0')} / {d.arId2.toString(16).padStart(8, '0')}
+                                </span>
+                              </div>
+                            )}
+                            {(d.volumeLabel || d.fileSystem) && (
+                              <div className="pt-1 mt-1 border-t space-y-1" style={{ borderColor: 'var(--hairline)' }}>
+                                <div className="flex justify-between gap-2">
+                                  <span style={{ color: 'var(--ink-tertiary)' }}>ボリューム名</span>
+                                  <span>{d.volumeLabel || '(未設定)'}</span>
+                                </div>
+                                <div className="flex justify-between gap-2">
+                                  <span style={{ color: 'var(--ink-tertiary)' }}>ファイルシステム</span>
+                                  <span>{d.fileSystem || '-'}</span>
+                                </div>
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+
+                      {/* Root Files / Folders on Data Volume */}
+                      {d.rootEntries.length > 0 && (
+                        <div
+                          className="p-3 rounded-md border space-y-1.5"
+                          style={{ background: 'var(--tray-inset)', borderColor: 'var(--hairline)' }}
+                        >
+                          <div className="text-[11px] font-semibold" style={{ color: 'var(--ink-tertiary)' }}>
+                            データ領域 ルート構成（上位 {d.rootEntries.length} 件）
+                          </div>
+                          <div className="flex flex-wrap gap-1.5 ds-mono text-[10.5px]">
+                            {d.rootEntries.map((name) => (
+                              <span
+                                key={name}
+                                className="px-2 py-0.5 rounded border"
+                                style={{ background: 'var(--deck)', borderColor: 'var(--hairline)', color: 'var(--ink-secondary)' }}
+                              >
+                                {name}
+                              </span>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+
+                      {/* Full Track Map (Audio + Data + Control Flags) */}
+                      {d.tracks.length > 0 && (
+                        <div
+                          className="rounded-md border overflow-hidden"
+                          style={{ background: 'var(--tray-inset)', borderColor: 'var(--hairline)' }}
+                        >
+                          <div
+                            className="px-3 py-1.5 border-b flex items-center justify-between text-[11px] font-semibold"
+                            style={{ borderColor: 'var(--hairline)', color: 'var(--ink-tertiary)' }}
+                          >
+                            <span>全セッション・全トラックマップ（データトラック＆TOCフラグ含む）</span>
+                            <span className="ds-mono font-normal">
+                              計 {d.tracks.length} トラック
+                            </span>
+                          </div>
+                          <div className="max-h-60 overflow-y-auto">
+                            <table className="w-full text-left border-collapse ds-mono text-[11px]">
+                              <thead>
+                                <tr className="border-b" style={{ borderColor: 'var(--hairline)', color: 'var(--ink-tertiary)' }}>
+                                  <th className="py-1.5 px-2.5 font-medium">Tr</th>
+                                  <th className="py-1.5 px-2 font-medium">Sess</th>
+                                  <th className="py-1.5 px-2 font-medium">種別</th>
+                                  <th className="py-1.5 px-2 font-medium">開始 MSF</th>
+                                  <th className="py-1.5 px-2 font-medium">LBA 範囲</th>
+                                  <th className="py-1.5 px-2 font-medium text-right">時間</th>
+                                  <th className="py-1.5 px-2 font-medium text-right">サイズ</th>
+                                  <th className="py-1.5 px-2.5 font-medium">TOC フラグ</th>
+                                </tr>
+                              </thead>
+                              <tbody>
+                                {d.tracks.map((tr) => (
+                                  <tr
+                                    key={tr.trackNumber}
+                                    className="border-b last:border-b-0"
+                                    style={{
+                                      borderColor: 'var(--hairline-soft)',
+                                      background: tr.kind === 'data' ? 'var(--retry-soft)' : 'transparent',
+                                    }}
+                                  >
+                                    <td className="py-1 px-2.5 font-semibold">
+                                      {String(tr.trackNumber).padStart(2, '0')}
+                                    </td>
+                                    <td className="py-1 px-2">S{tr.session}</td>
+                                    <td className="py-1 px-2">
+                                      <span
+                                        className="px-1.5 py-0.5 rounded text-[10px]"
+                                        style={{
+                                          background: tr.kind === 'audio' ? 'var(--accurate-soft)' : 'var(--deck)',
+                                          color: tr.kind === 'audio' ? 'var(--accurate)' : 'var(--retry)',
+                                        }}
+                                      >
+                                        {tr.kind === 'audio' ? '♪ 音声' : '▤ データ'}
+                                      </span>
+                                    </td>
+                                    <td className="py-1 px-2">{tr.startMsf}</td>
+                                    <td className="py-1 px-2" style={{ color: 'var(--ink-secondary)' }}>
+                                      {tr.startLba}..{tr.endLba}
+                                    </td>
+                                    <td className="py-1 px-2 text-right">{tr.durationStr}</td>
+                                    <td className="py-1 px-2 text-right">{tr.sizeMb.toFixed(1)} MB</td>
+                                    <td className="py-1 px-2.5">
+                                      <div className="flex flex-wrap gap-1">
+                                        {tr.preEmphasis && (
+                                          <span
+                                            className="px-1 rounded text-[9.5px]"
+                                            style={{ background: 'var(--retry-soft)', color: 'var(--retry)' }}
+                                            title="Pre-emphasis (50/15µs) フラグあり"
+                                          >
+                                            Pre-Emp
+                                          </span>
+                                        )}
+                                        {tr.fourChannel && (
+                                          <span
+                                            className="px-1 rounded text-[9.5px]"
+                                            style={{ background: 'var(--laser-soft)', color: 'var(--laser)' }}
+                                          >
+                                            4ch
+                                          </span>
+                                        )}
+                                        {tr.kind === 'audio' && (
+                                          <span
+                                            className="px-1 rounded text-[9.5px]"
+                                            style={{ background: 'var(--deck)', color: 'var(--ink-tertiary)' }}
+                                          >
+                                            {tr.copyPermitted ? 'SCMS:可' : 'SCMS:保護'}
+                                          </span>
+                                        )}
+                                        {tr.kind === 'data' && (
+                                          <span className="text-[10px]" style={{ color: 'var(--retry)' }}>
+                                            取込時除外
+                                          </span>
+                                        )}
+                                      </div>
+                                    </td>
+                                  </tr>
+                                ))}
+                              </tbody>
+                            </table>
+                          </div>
+                        </div>
+                      )}
+                    </>
+                  );
+                })()
+              ) : null}
+            </div>
+
+            <div className="px-4 py-2.5 border-t flex flex-wrap items-center justify-between gap-2" style={{ borderColor: 'var(--hairline)' }}>
+              <button
+                className="ds-btn ds-btn-subtle text-xs"
+                disabled={discInspectLoading || !selectedDrive}
+                onClick={() => openDiscInspector()}
+              >
+                再検査
+              </button>
+              <div className="flex items-center gap-2">
+                {discInspectData && (
+                  <button
+                    className="ds-btn ds-btn-subtle text-xs"
+                    onClick={() => {
+                      const d = discInspectData;
+                      const lines = [
+                        `[DiscSheet Disc Inspector]`,
+                        `Drive: ${d.driveLetter}\\ ${d.driveLabel}`,
+                        `Verdict: ${d.discTitle} (${d.discCategory})`,
+                        `Media: ${d.mediaProfile} (${d.mediaFamily}) | Status: ${d.discStatus} | Sessions: ${d.sessionCount}`,
+                        `Tracks: Audio=${d.audioTrackCount}, Data=${d.dataTrackCount}${d.totalDurationStr ? `, Duration=${d.totalDurationStr}` : ''}`,
+                        d.volumeLabel || d.fileSystem ? `Volume: ${d.volumeLabel || '-'} (${d.fileSystem || '-'})` : '',
+                        d.atipManufacturer ? `ATIP: ${d.atipManufacturer} (${d.atipLeadIn || '-'} / ${d.atipDiscType || '-'})` : '',
+                        d.mcnUpc ? `MCN/UPC: ${d.mcnUpc}` : '',
+                        d.hasCdText ? `CD-TEXT: ${[d.cdTextTitle, d.cdTextPerformer].filter(Boolean).join(' / ') || 'Present'}` : '',
+                        d.cddbDiscId ? `CDDB: ${d.cddbDiscId} | MB: ${d.mbDiscId || '-'}` : '',
+                        d.detectedFeatures.length > 0 ? `Features: ${d.detectedFeatures.join(' / ')}` : '',
+                        d.tracks.length > 0
+                          ? '\nTracks:\n' +
+                            d.tracks
+                              .map(
+                                (t) =>
+                                  `  Tr${String(t.trackNumber).padStart(2, '0')} [S${t.session}] ${t.kind.toUpperCase()} MSF=${t.startMsf} LBA=${t.startLba}..${t.endLba} (${t.durationStr}, ${t.sizeMb.toFixed(1)}MB)${t.preEmphasis ? ' [Pre-Emphasis]' : ''}`
+                              )
+                              .join('\n')
+                          : '',
+                      ].filter(Boolean);
+                      navigator.clipboard?.writeText(lines.join('\n'));
+                      showToast('ディスク素性レポートをコピーしました', 'accurate');
+                    }}
+                  >
+                    レポートをコピー
+                  </button>
+                )}
+                <button className="ds-btn ds-btn-primary h-8 text-xs" onClick={() => setDiscInspectorOpen(false)}>
                   閉じる
                 </button>
               </div>

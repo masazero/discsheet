@@ -9,6 +9,7 @@ import type {
   CdPreviewResult,
   CdTocInfo,
   CoverCandidate,
+  DiscInspectionResult,
   DriveInfo,
   DriveMediaState,
   EncoderPreset,
@@ -300,8 +301,27 @@ export async function setExplorerMenuEnabled(enabled: boolean): Promise<boolean>
 }
 
 export async function checkDriveMediaState(driveLetter: string): Promise<DriveMediaState> {
-  if (!isTauri()) return { hasAudioCd: false, trackCount: 0, cddbDiscId: '' };
+  if (!isTauri()) {
+    return {
+      hasAudioCd: false,
+      trackCount: 0,
+      cddbDiscId: '',
+      mediaPresent: false,
+      mediaProfile: '',
+      discCategory: 'empty',
+      discLabel: '',
+      volumeLabel: '',
+      mediaKey: '',
+    };
+  }
   return invoke<DriveMediaState>('check_drive_media_state', { driveLetter });
+}
+
+export async function inspectOpticalDisc(driveLetter: string): Promise<DiscInspectionResult> {
+  if (!isTauri()) {
+    throw new Error('ディスク素性インスペクタは Windows デスクトップ版で動作します');
+  }
+  return invoke<DiscInspectionResult>('inspect_optical_disc', { driveLetter });
 }
 
 export async function applyReplayGainFlac(paths: string[]): Promise<number> {

@@ -13,11 +13,11 @@ mod updater;
 
 use lyrics::{LyricsFetchRequest, LyricsFetchResult};
 use models::{
-    AudioVerifyResult, AutoCoverResult, CdPreviewResult, CdTocInfo, CoverCandidate, DriveInfo,
-    DriveMediaState, EncoderPreset, ExistingFileCheckRequest, ExistingFileCheckResult,
-    MetadataCandidate, OffsetCalibrationResult, ResizedImageResult, RipCompleteResult,
-    RipHistoryEntry, RipRequest, SteSaveItem, SteSaveResult, SteTrack, UpdateCheckResult,
-    UpdateInstallRequest, UpdaterConfigStatus,
+    AudioVerifyResult, AutoCoverResult, CdPreviewResult, CdTocInfo, CoverCandidate,
+    DiscInspectionResult, DriveInfo, DriveMediaState, EncoderPreset, ExistingFileCheckRequest,
+    ExistingFileCheckResult, MetadataCandidate, OffsetCalibrationResult, ResizedImageResult,
+    RipCompleteResult, RipHistoryEntry, RipRequest, SteSaveItem, SteSaveResult, SteTrack,
+    UpdateCheckResult, UpdateInstallRequest, UpdaterConfigStatus,
 };
 use organizer::{OrganizeFilesRequest, OrganizeFilesResponse};
 use reading::{SortReadingRequest, SortReadingResult};
@@ -98,6 +98,13 @@ fn set_explorer_menu_enabled(enabled: bool) -> Result<bool, String> {
 #[tauri::command]
 fn check_drive_media_state(drive_letter: String) -> DriveMediaState {
     cdrom::check_drive_media_state(&drive_letter)
+}
+
+#[tauri::command]
+async fn inspect_optical_disc(drive_letter: String) -> Result<DiscInspectionResult, String> {
+    tokio::task::spawn_blocking(move || cdrom::inspect_disc(&drive_letter))
+        .await
+        .map_err(|e| format!("ディスク素性調査タスク失敗: {}", e))?
 }
 
 #[tauri::command]
@@ -341,6 +348,7 @@ pub fn run() {
             get_explorer_menu_status,
             set_explorer_menu_enabled,
             check_drive_media_state,
+            inspect_optical_disc,
             apply_replay_gain_flac,
             get_app_version,
             get_updater_config,

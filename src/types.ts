@@ -411,6 +411,63 @@ export interface DriveMediaState {
   hasAudioCd: boolean;
   trackCount: number;
   cddbDiscId: string;
+  mediaPresent?: boolean;
+  mediaProfile?: string;
+  discCategory?: string;
+  discLabel?: string;
+  volumeLabel?: string;
+  mediaKey?: string;
+}
+
+export interface DiscTrackEntry {
+  trackNumber: number;
+  session: number;
+  kind: 'audio' | 'data';
+  startLba: number;
+  endLba: number;
+  lengthSectors: number;
+  startMsf: string;
+  durationStr: string;
+  sizeMb: number;
+  preEmphasis: boolean;
+  copyPermitted: boolean;
+  fourChannel: boolean;
+}
+
+export interface DiscInspectionResult {
+  driveLetter: string;
+  driveLabel: string;
+  mediaPresent: boolean;
+  isAudioRippable: boolean;
+  mediaProfile: string;
+  mediaFamily: string;
+  discCategory: string;
+  discTitle: string;
+  discExplanation: string;
+  discStatus: string;
+  erasable: boolean | null;
+  sessionCount: number;
+  audioTrackCount: number;
+  dataTrackCount: number;
+  totalDurationStr: string;
+  totalCapacityBytes: number;
+  usedBytes: number;
+  mcnUpc: string | null;
+  hasCdText: boolean;
+  cdTextTitle: string | null;
+  cdTextPerformer: string | null;
+  cddbDiscId: string | null;
+  mbDiscId: string | null;
+  arId1: number | null;
+  arId2: number | null;
+  atipManufacturer: string | null;
+  atipLeadIn: string | null;
+  atipDiscType: string | null;
+  volumeLabel: string | null;
+  fileSystem: string | null;
+  detectedFeatures: string[];
+  rootEntries: string[];
+  tracks: DiscTrackEntry[];
 }
 
 export interface LyricsQueryItem {

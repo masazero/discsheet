@@ -307,6 +307,73 @@ pub struct DriveMediaState {
     pub has_audio_cd: bool,
     pub track_count: u8,
     pub cddb_disc_id: String,
+    #[serde(default)]
+    pub media_present: bool,
+    #[serde(default)]
+    pub media_profile: String,
+    #[serde(default)]
+    pub disc_category: String,
+    #[serde(default)]
+    pub disc_label: String,
+    #[serde(default)]
+    pub volume_label: String,
+    #[serde(default)]
+    pub media_key: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiscTrackEntry {
+    pub track_number: u8,
+    pub session: u8,
+    pub kind: String, // "audio" | "data"
+    pub start_lba: u32,
+    pub end_lba: u32,
+    pub length_sectors: u32,
+    pub start_msf: String,
+    pub duration_str: String,
+    pub size_mb: f64,
+    pub pre_emphasis: bool,
+    pub copy_permitted: bool,
+    pub four_channel: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiscInspectionResult {
+    pub drive_letter: String,
+    pub drive_label: String,
+    pub media_present: bool,
+    pub is_audio_rippable: bool,
+    pub media_profile: String,
+    pub media_family: String, // "CD" | "DVD" | "Blu-ray" | "None" | "Unknown"
+    pub disc_category: String,
+    pub disc_title: String,
+    pub disc_explanation: String,
+    pub disc_status: String,
+    pub erasable: Option<bool>,
+    pub session_count: u8,
+    pub audio_track_count: u8,
+    pub data_track_count: u8,
+    pub total_duration_str: String,
+    pub total_capacity_bytes: u64,
+    pub used_bytes: u64,
+    pub mcn_upc: Option<String>,
+    pub has_cd_text: bool,
+    pub cd_text_title: Option<String>,
+    pub cd_text_performer: Option<String>,
+    pub cddb_disc_id: Option<String>,
+    pub mb_disc_id: Option<String>,
+    pub ar_id1: Option<u32>,
+    pub ar_id2: Option<u32>,
+    pub atip_manufacturer: Option<String>,
+    pub atip_lead_in: Option<String>,
+    pub atip_disc_type: Option<String>,
+    pub volume_label: Option<String>,
+    pub file_system: Option<String>,
+    pub detected_features: Vec<String>,
+    pub root_entries: Vec<String>,
+    pub tracks: Vec<DiscTrackEntry>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
