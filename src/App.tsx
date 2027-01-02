@@ -499,7 +499,7 @@ export default function App() {
   const [organizing, setOrganizing] = useState(false);
 
   // Software Version & Auto-Updater state
-  const [appVersion, setAppVersion] = useState<string>('0.7.4');
+  const [appVersion, setAppVersion] = useState<string>('0.7.5');
   const [updaterConfig, setUpdaterConfig] = useState<UpdaterConfigStatus>({
     hasToken: false,
     repo: 'masazero/discsheet',

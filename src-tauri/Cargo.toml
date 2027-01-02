@@ -1,6 +1,6 @@
 [package]
 name = "discsheet"
-version = "0.7.4"
+version = "0.7.5"
 description = "Modern Windows FLAC CD Ripper & Excel-like Tag Editor"
 authors = ["DiscSheet Contributors"]
 edition = "2021"

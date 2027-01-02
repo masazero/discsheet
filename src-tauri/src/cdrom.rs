@@ -495,6 +495,82 @@ pub fn classify_disc(
     }
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct ChunkReadStats {
+    pub retried: bool,
+    pub scsi_recovered_sectors: u32,
+    pub interpolated_lbas: Vec<u32>,
+}
+
+/// Click-free linear stereo 16-bit LE PCM interpolation over uncorrectable CD-DA sectors
+/// (mimicking a hardware CD player's CIRC error concealment for intentional CCCD/scratch errors).
+pub fn interpolate_bad_sectors(buf: &mut [u8], bad_flags: &[bool], prev_tail_frame: Option<[u8; 4]>) {
+    const FRAMES_PER_SECTOR: usize = 588;
+    let sector_count = bad_flags.len();
+    if sector_count == 0 || buf.len() < sector_count * CD_SECTOR_SIZE {
+        return;
+    }
+
+    let read_frame = |data: &[u8], frame_idx: usize| -> (i32, i32) {
+        let off = frame_idx * 4;
+        let l = i16::from_le_bytes([data[off], data[off + 1]]) as i32;
+        let r = i16::from_le_bytes([data[off + 2], data[off + 3]]) as i32;
+        (l, r)
+    };
+
+    let mut s = 0usize;
+    while s < sector_count {
+        if !bad_flags[s] {
+            s += 1;
+            continue;
+        }
+        let run_start = s;
+        while s < sector_count && bad_flags[s] {
+            s += 1;
+        }
+        let run_end = s;
+
+        let (l0, r0) = if run_start > 0 {
+            read_frame(buf, run_start * FRAMES_PER_SECTOR - 1)
+        } else if let Some(prev) = prev_tail_frame {
+            (
+                i16::from_le_bytes([prev[0], prev[1]]) as i32,
+                i16::from_le_bytes([prev[2], prev[3]]) as i32,
+            )
+        } else {
+            (0, 0)
+        };
+
+        let (l1, r1) = if run_end < sector_count {
+            read_frame(buf, run_end * FRAMES_PER_SECTOR)
+        } else {
+            (0, 0)
+        };
+
+        let start_frame = run_start * FRAMES_PER_SECTOR;
+        let end_frame = run_end * FRAMES_PER_SECTOR;
+        let total_frames = end_frame - start_frame;
+        let denom = (total_frames + 1) as f64;
+
+        for i in 0..total_frames {
+            let t = ((i + 1) as f64) / denom;
+            let l = ((l0 as f64) + ((l1 - l0) as f64) * t)
+                .round()
+                .clamp(i16::MIN as f64, i16::MAX as f64) as i16;
+            let r = ((r0 as f64) + ((r1 - r0) as f64) * t)
+                .round()
+                .clamp(i16::MIN as f64, i16::MAX as f64) as i16;
+            let off = (start_frame + i) * 4;
+            let lb = l.to_le_bytes();
+            let rb = r.to_le_bytes();
+            buf[off] = lb[0];
+            buf[off + 1] = lb[1];
+            buf[off + 2] = rb[0];
+            buf[off + 3] = rb[1];
+        }
+    }
+}
+
 // =============================================================================
 // WINDOWS NATIVE WIN32 CD-ROM IMPLEMENTATION
 // =============================================================================
@@ -744,7 +820,7 @@ mod platform {
         }
     }
 
-    fn scsi_read_cmd(handle: HANDLE, cdb: &[u8], data_buf: &mut [u8]) -> bool {
+    fn scsi_read_cmd_timeout(handle: HANDLE, cdb: &[u8], data_buf: &mut [u8], timeout_sec: u32) -> bool {
         if cdb.len() > 16 || data_buf.is_empty() {
             return false;
         }
@@ -762,7 +838,7 @@ mod platform {
                 sense_info_length: 32,
                 data_in: SCSI_IOCTL_DATA_IN,
                 data_transfer_length: data_buf.len() as u32,
-                time_out_value: 5,
+                time_out_value: timeout_sec.max(1),
                 data_buffer: data_buf.as_mut_ptr() as *mut c_void,
                 sense_info_offset: std::mem::size_of::<ScsiPassThroughDirect>() as u32,
                 cdb: cdb_arr,
@@ -784,6 +860,10 @@ mod platform {
             )
         };
         ok != 0 && req.sptd.scsi_status == 0
+    }
+
+    fn scsi_read_cmd(handle: HANDLE, cdb: &[u8], data_buf: &mut [u8]) -> bool {
+        scsi_read_cmd_timeout(handle, cdb, data_buf, 5)
     }
 
     fn mmc_profile_name(profile: u16) -> Option<&'static str> {
@@ -1619,6 +1699,221 @@ mod platform {
         Ok((buf1, retried))
     }
 
+    /// Direct SCSI READ CD (0xBE) for a multi-sector audio chunk using Any Sector Type (0x00) + User Data (0x10).
+    /// Bypasses Windows cdrom.sys strict mode rejection on CCCD discs with tampered Q-subchannels/TOC.
+    fn scsi_read_cd_chunk(handle: HANDLE, start_lba: u32, sector_count: u32, buf: &mut [u8]) -> bool {
+        if sector_count == 0 || buf.len() < (sector_count as usize) * CD_SECTOR_SIZE {
+            return false;
+        }
+        let b = start_lba.to_be_bytes();
+        let cdb = [
+            0xBE,
+            0x00, // Expected Sector Type: Any
+            b[0],
+            b[1],
+            b[2],
+            b[3],
+            ((sector_count >> 16) & 0xFF) as u8,
+            ((sector_count >> 8) & 0xFF) as u8,
+            (sector_count & 0xFF) as u8,
+            0x10, // User Data (2352 bytes/sector)
+            0x00, // Sub-channel: none
+            0x00,
+        ];
+        scsi_read_cmd_timeout(handle, &cdb, buf, 6)
+    }
+
+    /// Direct SCSI READ CD (0xBE) for a single 2352-byte CD-DA sector.
+    /// Supports flags=0x10 (User Data only, 2352B) and flags=0x12 (User Data + 294B C2 pointers).
+    fn scsi_read_cd_sector(
+        handle: HANDLE,
+        lba: u32,
+        expected_type: u8,
+        flags: u8,
+        out_sector: &mut [u8],
+    ) -> bool {
+        if out_sector.len() < CD_SECTOR_SIZE {
+            return false;
+        }
+        let b = lba.to_be_bytes();
+        let cdb = [
+            0xBE,
+            expected_type,
+            b[0],
+            b[1],
+            b[2],
+            b[3],
+            0x00,
+            0x00,
+            0x01,
+            flags,
+            0x00,
+            0x00,
+        ];
+        if flags == 0x12 {
+            let mut tmp = [0u8; CD_SECTOR_SIZE + 294];
+            if scsi_read_cmd_timeout(handle, &cdb, &mut tmp, 4) {
+                out_sector[..CD_SECTOR_SIZE].copy_from_slice(&tmp[..CD_SECTOR_SIZE]);
+                true
+            } else {
+                false
+            }
+        } else {
+            scsi_read_cmd_timeout(handle, &cdb, &mut out_sector[..CD_SECTOR_SIZE], 4)
+        }
+    }
+
+    /// Resilient CD-DA chunk reader for ripping:
+    /// 1) Fast path: standard 26-sector IOCTL_CDROM_RAW_READ (+ optional secure verify) — 100% identical to normal Audio CDs.
+    /// 2) Fallback on error (e.g. avex CDS-200 CCCD intentional error sectors / scratches):
+    ///    tries multi-sector SCSI READ CD (0xBE), then 1-sector-at-a-time RAW_READ / SCSI READ CD (AnyType, CD-DA+C2, retry),
+    ///    and finally click-free linear stereo interpolation for genuinely uncorrectable 13.3ms sectors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn read_audio_sectors_resilient(
+        drive_letter: &str,
+        start_lba: u32,
+        sector_count: u32,
+        secure_verify: bool,
+        force_cache_flush: bool,
+        disc_leadout_lba: u32,
+        prev_tail_frame: Option<[u8; 4]>,
+        cancel_flag: &std::sync::atomic::AtomicBool,
+        consecutive_bad: &mut u32,
+    ) -> Result<(Vec<u8>, ChunkReadStats), String> {
+        let byte_len = (sector_count as usize) * CD_SECTOR_SIZE;
+        let handle = open_drive_handle(drive_letter)?;
+
+        if force_cache_flush {
+            flush_drive_cache_seek(handle, start_lba, disc_leadout_lba);
+        }
+
+        let mut buf1 = vec![0u8; byte_len];
+        let mut stats = ChunkReadStats::default();
+
+        if raw_read_once(handle, start_lba, sector_count, &mut buf1) {
+            *consecutive_bad = 0;
+            if secure_verify {
+                let mut buf2 = vec![0u8; byte_len];
+                if force_cache_flush {
+                    flush_drive_cache_seek(handle, start_lba, disc_leadout_lba);
+                }
+                let ok2 = raw_read_once(handle, start_lba, sector_count, &mut buf2);
+                if ok2 && buf1 != buf2 {
+                    stats.retried = true;
+                    let mut seen: Vec<Vec<u8>> = vec![buf1.clone(), buf2];
+                    for _ in 0..4 {
+                        if cancel_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                            unsafe { CloseHandle(handle) };
+                            return Err("ユーザーによってリッピングが中止されました".to_string());
+                        }
+                        flush_drive_cache_seek(handle, start_lba, disc_leadout_lba);
+                        let mut candidate = vec![0u8; byte_len];
+                        if raw_read_once(handle, start_lba, sector_count, &mut candidate) {
+                            if seen.iter().any(|prev| prev == &candidate) {
+                                buf1 = candidate;
+                                break;
+                            }
+                            seen.push(candidate);
+                        }
+                    }
+                }
+            }
+            unsafe { CloseHandle(handle) };
+            return Ok((buf1, stats));
+        }
+
+        // Fallback path: open RW handle for direct SCSI Pass-Through READ CD (0xBE)
+        stats.retried = true;
+        let scsi_handle = open_drive_handle_rw_or_r(drive_letter).ok();
+
+        // Tier 1: Try multi-sector SCSI READ CD (0xBE, Any Type, User Data)
+        if let Some(sh) = scsi_handle {
+            if scsi_read_cd_chunk(sh, start_lba, sector_count, &mut buf1) {
+                *consecutive_bad = 0;
+                stats.scsi_recovered_sectors = sector_count;
+                unsafe {
+                    CloseHandle(sh);
+                    CloseHandle(handle);
+                }
+                return Ok((buf1, stats));
+            }
+        }
+
+        // Tier 2: Sector-by-sector recovery (isolates CCCD intentional bad sectors while preserving healthy neighbors!)
+        let mut bad_flags = vec![false; sector_count as usize];
+        for i in 0..sector_count {
+            if cancel_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                unsafe {
+                    if let Some(sh) = scsi_handle {
+                        CloseHandle(sh);
+                    }
+                    CloseHandle(handle);
+                }
+                return Err("ユーザーによってリッピングが中止されました".to_string());
+            }
+
+            let lba = start_lba + i;
+            let off = (i as usize) * CD_SECTOR_SIZE;
+            let sec_slice = &mut buf1[off..off + CD_SECTOR_SIZE];
+
+            // 2a: Standard 1-sector RAW_READ (fast & lossless for the healthy sectors around a bad sector)
+            if raw_read_once(handle, lba, 1, sec_slice) {
+                *consecutive_bad = 0;
+                continue;
+            }
+
+            // 2b: Direct SCSI READ CD (0xBE) escalation ladder
+            let mut recovered = false;
+            if let Some(sh) = scsi_handle {
+                if scsi_read_cd_sector(sh, lba, 0x00, 0x10, sec_slice)
+                    || scsi_read_cd_sector(sh, lba, 0x04, 0x12, sec_slice)
+                    || scsi_read_cd_sector(sh, lba, 0x00, 0x12, sec_slice)
+                {
+                    recovered = true;
+                } else {
+                    flush_drive_cache_seek(handle, lba, disc_leadout_lba);
+                    if scsi_read_cd_sector(sh, lba, 0x00, 0x10, sec_slice) {
+                        recovered = true;
+                    }
+                }
+            }
+
+            if recovered {
+                *consecutive_bad = 0;
+                stats.scsi_recovered_sectors += 1;
+            } else {
+                bad_flags[i as usize] = true;
+                stats.interpolated_lbas.push(lba);
+                *consecutive_bad = consecutive_bad.saturating_add(1);
+                if *consecutive_bad >= 50 {
+                    unsafe {
+                        if let Some(sh) = scsi_handle {
+                            CloseHandle(sh);
+                        }
+                        CloseHandle(handle);
+                    }
+                    return Err(format!(
+                        "連続 {} セクタの読み取りに失敗しました（ディスク排出または深刻な破損: LBA {}）",
+                        *consecutive_bad, lba
+                    ));
+                }
+            }
+        }
+
+        unsafe {
+            if let Some(sh) = scsi_handle {
+                CloseHandle(sh);
+            }
+            CloseHandle(handle);
+        }
+
+        if !stats.interpolated_lbas.is_empty() {
+            interpolate_bad_sectors(&mut buf1, &bad_flags, prev_tail_frame);
+        }
+
+        Ok((buf1, stats))
+    }
+
     pub fn eject_drive(drive_letter: &str) -> Result<(), String> {
         let handle = open_drive_handle(drive_letter)?;
         let mut returned: u32 = 0;
@@ -2047,6 +2342,24 @@ mod platform {
         Ok((vec![0u8; (sector_count as usize) * CD_SECTOR_SIZE], false))
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn read_audio_sectors_resilient(
+        _drive_letter: &str,
+        _start_lba: u32,
+        sector_count: u32,
+        _secure_verify: bool,
+        _force_cache_flush: bool,
+        _disc_leadout_lba: u32,
+        _prev_tail_frame: Option<[u8; 4]>,
+        _cancel_flag: &std::sync::atomic::AtomicBool,
+        _consecutive_bad: &mut u32,
+    ) -> Result<(Vec<u8>, ChunkReadStats), String> {
+        Ok((
+            vec![0u8; (sector_count as usize) * CD_SECTOR_SIZE],
+            ChunkReadStats::default(),
+        ))
+    }
+
     pub fn eject_drive(_drive_letter: &str) -> Result<(), String> {
         Ok(())
     }
@@ -2061,7 +2374,8 @@ mod platform {
 }
 
 pub use platform::{
-    eject_drive, inspect_disc, list_drives, read_audio_sectors, read_audio_sectors_opts, read_toc,
+    eject_drive, inspect_disc, list_drives, read_audio_sectors, read_audio_sectors_opts,
+    read_audio_sectors_resilient, read_toc,
 };
 
 fn empty_media_state() -> crate::models::DriveMediaState {
@@ -2124,6 +2438,58 @@ pub fn read_audio_sectors_padded(
     let copy_len = chunk.len().min(out.len().saturating_sub(dest_offset));
     out[dest_offset..dest_offset + copy_len].copy_from_slice(&chunk[..copy_len]);
     Ok((out, retried))
+}
+
+/// Resilient padded reader for CD ripping with SCSI READ CD (0xBE) fallback and click-free
+/// linear interpolation over uncorrectable CCCD/scratch error sectors.
+#[allow(clippy::too_many_arguments)]
+pub fn read_audio_sectors_padded_resilient(
+    drive_letter: &str,
+    start_lba: i64,
+    sector_count: u32,
+    disc_leadout_lba: u32,
+    secure_verify: bool,
+    force_cache_flush: bool,
+    prev_tail_frame: Option<[u8; 4]>,
+    cancel_flag: &std::sync::atomic::AtomicBool,
+    consecutive_bad: &mut u32,
+) -> Result<(Vec<u8>, ChunkReadStats), String> {
+    let total_bytes = (sector_count as usize) * CD_SECTOR_SIZE;
+    let mut out = vec![0u8; total_bytes];
+    if sector_count == 0 {
+        return Ok((out, ChunkReadStats::default()));
+    }
+
+    let req_end = start_lba + (sector_count as i64);
+    let max_lba = if disc_leadout_lba > 0 {
+        disc_leadout_lba as i64
+    } else {
+        i64::MAX
+    };
+
+    let valid_start = start_lba.max(0);
+    let valid_end = req_end.min(max_lba);
+    if valid_start >= valid_end {
+        return Ok((out, ChunkReadStats::default()));
+    }
+
+    let valid_count = (valid_end - valid_start) as u32;
+    let (chunk, stats) = read_audio_sectors_resilient(
+        drive_letter,
+        valid_start as u32,
+        valid_count,
+        secure_verify,
+        force_cache_flush,
+        disc_leadout_lba,
+        prev_tail_frame,
+        cancel_flag,
+        consecutive_bad,
+    )?;
+
+    let dest_offset = ((valid_start - start_lba) as usize) * CD_SECTOR_SIZE;
+    let copy_len = chunk.len().min(out.len().saturating_sub(dest_offset));
+    out[dest_offset..dest_offset + copy_len].copy_from_slice(&chunk[..copy_len]);
+    Ok((out, stats))
 }
 
 pub fn check_drive_media_state(drive_letter: &str) -> crate::models::DriveMediaState {
@@ -2388,6 +2754,31 @@ mod tests {
         let c = classify_disc(true, "CD", "CD-R", true, 0, 0, 0, false, 0, false, None, &[]);
         assert_eq!(c.category, "blank");
         assert!(c.title.contains("ブランク CD-R"));
+    }
+
+    #[test]
+    fn test_interpolate_bad_sectors() {
+        // 3 sectors: sector 0 = (+1000, -1000), sector 1 = bad, sector 2 = (+2000, -2000)
+        let mut buf = vec![0u8; CD_SECTOR_SIZE * 3];
+        for f in 0..588 {
+            let off0 = f * 4;
+            buf[off0..off0 + 2].copy_from_slice(&1000i16.to_le_bytes());
+            buf[off0 + 2..off0 + 4].copy_from_slice(&(-1000i16).to_le_bytes());
+
+            let off2 = CD_SECTOR_SIZE * 2 + f * 4;
+            buf[off2..off2 + 2].copy_from_slice(&2000i16.to_le_bytes());
+            buf[off2 + 2..off2 + 4].copy_from_slice(&(-2000i16).to_le_bytes());
+        }
+        interpolate_bad_sectors(&mut buf, &[false, true, false], None);
+        // Midpoint of sector 1 (frame 294 of 588) should be near (+1500, -1500)
+        let mid_off = CD_SECTOR_SIZE + 294 * 4;
+        let mid_l = i16::from_le_bytes([buf[mid_off], buf[mid_off + 1]]);
+        let mid_r = i16::from_le_bytes([buf[mid_off + 2], buf[mid_off + 3]]);
+        assert!((mid_l - 1500).abs() <= 2, "mid_l={}", mid_l);
+        assert!((mid_r + 1500).abs() <= 2, "mid_r={}", mid_r);
+        // Healthy neighbor sectors must remain untouched
+        assert_eq!(i16::from_le_bytes([buf[0], buf[1]]), 1000);
+        assert_eq!(i16::from_le_bytes([buf[CD_SECTOR_SIZE * 2], buf[CD_SECTOR_SIZE * 2 + 1]]), 2000);
     }
 }
 

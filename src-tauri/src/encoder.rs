@@ -1,6 +1,6 @@
 use crate::cdrom::{
     compute_accuraterip_crcs, eject_drive, find_frame450_offset_matches, read_audio_sectors,
-    read_audio_sectors_padded, CD_SECTOR_SIZE, SECTORS_PER_SECOND,
+    read_audio_sectors_padded_resilient, CD_SECTOR_SIZE, SECTORS_PER_SECOND,
 };
 use crate::metadata::{fetch_accuraterip_checksums, AccurateRipDbEntry};
 use crate::models::{
@@ -708,60 +708,86 @@ pub async fn run_rip_job(
         let ar_idx = (track.track_number as usize).saturating_sub(1);
         let track_ar_entries = ar_db.get(ar_idx);
 
-        let read_track_pass = |force_cache_flush: bool| -> Result<Vec<u8>, String> {
-            let mut buf: Vec<u8> = Vec::with_capacity((total_read_sectors as usize) * CD_SECTOR_SIZE);
-            let chunk_size: u32 = 26;
-            let mut cur_sector: u32 = 0;
-            let track_start = Instant::now();
+        let read_track_pass =
+            |force_cache_flush: bool| -> Result<(Vec<u8>, u32, Vec<u32>), String> {
+                let mut buf: Vec<u8> =
+                    Vec::with_capacity((total_read_sectors as usize) * CD_SECTOR_SIZE);
+                let chunk_size: u32 = 26;
+                let mut cur_sector: u32 = 0;
+                let track_start = Instant::now();
+                let mut consecutive_bad: u32 = 0;
+                let mut total_scsi_recovered: u32 = 0;
+                let mut interpolated_lbas: Vec<u32> = Vec::new();
 
-            while cur_sector < total_read_sectors {
-                if cancel_flag.load(Ordering::Relaxed) {
-                    return Err("ユーザーによってリッピングが中止されました".to_string());
-                }
-                let count = (total_read_sectors - cur_sector).min(chunk_size);
-                let lba_signed = read_start_lba + (cur_sector as i64);
+                while cur_sector < total_read_sectors {
+                    if cancel_flag.load(Ordering::Relaxed) {
+                        return Err("ユーザーによってリッピングが中止されました".to_string());
+                    }
+                    let count = (total_read_sectors - cur_sector).min(chunk_size);
+                    let lba_signed = read_start_lba + (cur_sector as i64);
+                    let prev_tail_frame: Option<[u8; 4]> = if buf.len() >= 4 {
+                        let n = buf.len();
+                        Some([buf[n - 4], buf[n - 3], buf[n - 2], buf[n - 1]])
+                    } else {
+                        None
+                    };
 
-                let (chunk, retried) = read_audio_sectors_padded(
-                    &req.drive_letter,
-                    lba_signed,
-                    count,
-                    req.disc_leadout_lba,
-                    req.accurate_rip,
-                    force_cache_flush,
-                )?;
-                buf.extend_from_slice(&chunk);
-                cur_sector += count;
+                    let (chunk, stats) = read_audio_sectors_padded_resilient(
+                        &req.drive_letter,
+                        lba_signed,
+                        count,
+                        req.disc_leadout_lba,
+                        req.accurate_rip,
+                        force_cache_flush,
+                        prev_tail_frame,
+                        &cancel_flag,
+                        &mut consecutive_bad,
+                    )?;
+                    total_scsi_recovered =
+                        total_scsi_recovered.saturating_add(stats.scsi_recovered_sectors);
+                    interpolated_lbas.extend_from_slice(&stats.interpolated_lbas);
+                    buf.extend_from_slice(&chunk);
+                    cur_sector += count;
 
-                let pct = ((cur_sector as f64 / total_read_sectors.max(1) as f64) * 100.0).min(100.0) as u8;
-                let elapsed = track_start.elapsed().as_secs_f64().max(0.05);
-                let audio_secs = (cur_sector as f64) / (SECTORS_PER_SECOND as f64);
-                let speed_x = audio_secs / elapsed;
+                    let pct = ((cur_sector as f64 / total_read_sectors.max(1) as f64) * 100.0)
+                        .min(100.0) as u8;
+                    let elapsed = track_start.elapsed().as_secs_f64().max(0.05);
+                    let audio_secs = (cur_sector as f64) / (SECTORS_PER_SECOND as f64);
+                    let speed_x = audio_secs / elapsed;
+                    let speed_label = if !interpolated_lbas.is_empty() {
+                        format!("{:.1}x · 補完{}", speed_x, interpolated_lbas.len())
+                    } else if total_scsi_recovered > 0 {
+                        format!("{:.1}x · SCSI救済", speed_x)
+                    } else {
+                        format!("{:.1}x", speed_x)
+                    };
 
-                let _ = app.emit(
-                    "rip-progress",
-                    RipProgressEvent {
-                        track_number: track.track_number,
-                        status: if retried || force_cache_flush {
-                            "retry".into()
-                        } else {
-                            "reading".into()
+                    let _ = app.emit(
+                        "rip-progress",
+                        RipProgressEvent {
+                            track_number: track.track_number,
+                            status: if stats.retried || force_cache_flush {
+                                "retry".into()
+                            } else {
+                                "reading".into()
+                            },
+                            progress: pct,
+                            speed: speed_label,
+                            ratio: String::new(),
+                            ar_status: String::new(),
+                            ar_text: String::new(),
+                            verify_status: String::new(),
+                            verify_text: String::new(),
+                            output_path: None,
+                            error: None,
                         },
-                        progress: pct,
-                        speed: format!("{:.1}x", speed_x),
-                        ratio: String::new(),
-                        ar_status: String::new(),
-                        ar_text: String::new(),
-                        verify_status: String::new(),
-                        verify_text: String::new(),
-                        output_path: None,
-                        error: None,
-                    },
-                );
-            }
-            Ok(buf)
-        };
+                    );
+                }
+                Ok((buf, total_scsi_recovered, interpolated_lbas))
+            };
 
-        let mut raw_buf = read_track_pass(false)?;
+        let (mut raw_buf, mut track_scsi_recovered, mut track_interpolated_lbas) =
+            read_track_pass(false)?;
         let (mut crc, mut ar_status, mut ar_text, mut matched_p_off) = evaluate_ar(
             &raw_buf,
             base_idx,
@@ -773,8 +799,9 @@ pub async fn run_rip_job(
             req.accurate_rip,
         );
 
-        // If registered in AccurateRip DB yet mismatched on Pass 1, perform 1 cache-busted re-read pass!
-        if req.accurate_rip && ar_status == "mismatch" {
+        // If registered in AccurateRip DB yet mismatched on Pass 1 (and no uncorrectable CCCD/scratch
+        // sectors were already interpolated), perform 1 cache-busted re-read pass!
+        if req.accurate_rip && ar_status == "mismatch" && track_interpolated_lbas.is_empty() {
             let _ = app.emit(
                 "rip-progress",
                 RipProgressEvent {
@@ -791,7 +818,7 @@ pub async fn run_rip_job(
                     error: None,
                 },
             );
-            if let Ok(retry_buf) = read_track_pass(true) {
+            if let Ok((retry_buf, r_scsi, r_interp)) = read_track_pass(true) {
                 let (rcrc, rstatus, rtext, rp_off) = evaluate_ar(
                     &retry_buf,
                     base_idx,
@@ -808,7 +835,26 @@ pub async fn run_rip_job(
                     ar_status = rstatus;
                     ar_text = format!("{} (再読込救済)", rtext);
                     matched_p_off = rp_off;
+                    track_scsi_recovered = r_scsi;
+                    track_interpolated_lbas = r_interp;
                 }
+            }
+        }
+
+        // Reflect CCCD/scratch sector recovery transparently in track AR badge text
+        if !track_interpolated_lbas.is_empty() {
+            let n = track_interpolated_lbas.len();
+            if ar_status == "unregistered" || ar_status == "off" || ar_status.is_empty() {
+                ar_status = "mismatch".to_string();
+                ar_text = format!("CCCD/傷 補完({}セクタ)", n);
+            } else {
+                ar_text = format!("{} · 補完{}", ar_text, n);
+            }
+        } else if track_scsi_recovered > 0 {
+            if ar_status == "unregistered" || ar_status == "off" || ar_status.is_empty() {
+                ar_text = format!("SCSI救済({}セクタ)", track_scsi_recovered);
+            } else if ar_status == "accurate" {
+                ar_text = format!("{} · SCSI救済", ar_text);
             }
         }
 
@@ -961,6 +1007,28 @@ pub async fn run_rip_job(
             preset.short_name,
             ratio_str
         ));
+        if track_scsi_recovered > 0 || !track_interpolated_lbas.is_empty() {
+            let lba_preview: Vec<String> = track_interpolated_lbas
+                .iter()
+                .take(12)
+                .map(|l| l.to_string())
+                .collect();
+            let lba_suffix = if track_interpolated_lbas.len() > 12 {
+                format!(" ... (計{}件)", track_interpolated_lbas.len())
+            } else {
+                String::new()
+            };
+            log_lines.push(format!(
+                "  -> [CCCD/エラー救済] SCSI READ CD 救済: {}セクタ / 線形補完(CIRC相当): {}セクタ{}",
+                track_scsi_recovered,
+                track_interpolated_lbas.len(),
+                if lba_preview.is_empty() {
+                    String::new()
+                } else {
+                    format!(" [LBA: {}{}]", lba_preview.join(", "), lba_suffix)
+                }
+            ));
+        }
 
         if let Some(fname) = out_path.file_name().and_then(|s| s.to_str()) {
             cue_entries.push((
